@@ -210,6 +210,7 @@ function generarTwp(res) {
     'import de @playwright/test',
     archivo
   );
+  src = reemplazar(src, /require\('\.\//g, "require('../", 'rutas relativas', archivo);
   if (res.device) {
     src = reemplazar(
       src,

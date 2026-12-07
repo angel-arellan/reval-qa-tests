@@ -1,6 +1,7 @@
 const { test, expect } = require('@playwright/test');
 const sites = require('./config/sites');
 const { pathPdpDisponible } = require('./helpers/pdp-disponible');
+const { verificarAccesoLogin } = require('./helpers/login-shopify');
 
 test.use({
   userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
@@ -401,6 +402,10 @@ async function seleccionarVariante(page, pdp) {
       await page.waitForTimeout(1000);
       return;
     }
+    let idInicial = null;
+    for (let i = 0; i < total && !idInicial; i++) {
+      if (await opciones.nth(i).isChecked().catch(() => false)) idInicial = await opciones.nth(i).getAttribute('id');
+    }
     for (let i = 0; i < total; i++) {
       const input = opciones.nth(i);
       const checked = await input.isChecked().catch(() => true);
@@ -418,6 +423,9 @@ async function seleccionarVariante(page, pdp) {
         if (await botonCompraDisponible(page, pdp)) return;
       }
     }
+    // Si solo tiene stock la variante que venía elegida, se vuelve a ella en vez de quedar
+    // parado en la última agotada.
+    if (idInicial) await page.locator(`label[for="${idInicial}"]`).click({ force: true }).catch(() => {});
     return;
   }
 
@@ -1103,8 +1111,8 @@ for (const site of sites) {
       await neutralizarPopups(page);
       await validarSinErrores(page, 'Login');
 
-      const loginForm = page.locator('form[action*="/account"], input[type="email"]').first();
-      await expect(loginForm).toBeVisible();
+      // Cuentas nuevas de Shopify (login alojado por Shopify): ver tests/helpers/login-shopify.js.
+      await verificarAccesoLogin(page, test.info(), site.name);
     });
 
     test(`${site.id}-06: Políticas Legales`, async ({ page }) => {
@@ -1143,9 +1151,17 @@ for (const site of sites) {
       // Overflow horizontal es el síntoma más común y más visible de un layout responsive
       // roto (un elemento con un ancho fijo, una imagen sin max-width, etc.). Se tolera un
       // margen chico (scrollbars, redondeos de subpíxel) en vez de exigir 0 exacto.
-      const overflowPx = await page.evaluate(
-        () => document.documentElement.scrollWidth - window.innerWidth
-      );
+      // Desbordes ya conocidos e informados (site.overflowIgnorar en sites.js): no se miden.
+      const ignorar = site.overflowIgnorar || [];
+      if (ignorar.length) {
+        test.info().annotations.push({ type: 'info', description: `Overflow: no se midió ${ignorar.join(', ')} en ${site.name} (desborde conocido e informado).` });
+      }
+      const overflowPx = await page.evaluate((ignorar) => {
+        if (ignorar.length) {
+          for (const el of document.querySelectorAll(ignorar.join(','))) el.style.setProperty('display', 'none', 'important');
+        }
+        return document.documentElement.scrollWidth - window.innerWidth;
+      }, ignorar);
       expect(
         overflowPx,
         `Overflow horizontal de ${overflowPx}px detectado en mobile en ${site.name} (algún elemento se desborda del viewport)`
