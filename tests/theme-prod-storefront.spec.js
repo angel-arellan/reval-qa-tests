@@ -1,4 +1,5 @@
 const { test, expect } = require('@playwright/test');
+const { verificarAccesoLogin } = require('./helpers/login-shopify');
 
 const BASE_URL = process.env.STOREFRONT_URL || 'https://www.thewellnessproject.com.ar';
 const PRODUCTO_BUSQUEDA = 'creatina';
@@ -144,8 +145,8 @@ test.describe(`Storefront Suite Definitiva – ${BASE_URL}`, () => {
     await neutralizarPopups(page);
     await validarSinErrores(page, 'Login');
 
-    const loginForm = page.locator('form[action*="/account"], input[type="email"]').first();
-    await expect(loginForm).toBeVisible();
+    // Cuentas nuevas de Shopify (login alojado por Shopify): ver tests/helpers/login-shopify.js.
+    await verificarAccesoLogin(page, test.info(), 'The Wellness Project');
   });
 
   test('STF-06: Políticas Legales', async ({ page }) => {

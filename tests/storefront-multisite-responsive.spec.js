@@ -114,8 +114,12 @@ async function paginas(page, site, { incluirHome }) {
 
 // Mide el overflow horizontal y, si lo hay, identifica los elementos más anchos que el
 // viewport para que el reporte diga QUÉ se desborda, no solo cuánto.
-async function medirOverflow(page) {
-  return page.evaluate(() => {
+async function medirOverflow(page, ignorar = []) {
+  return page.evaluate((ignorar) => {
+    // Desbordes ya conocidos e informados (site.overflowIgnorar en sites.js): no se miden.
+    if (ignorar.length) {
+      for (const el of document.querySelectorAll(ignorar.join(','))) el.style.setProperty('display', 'none', 'important');
+    }
     const ancho = window.innerWidth;
     // Se mide lo que el usuario sufre de verdad: cuánto se puede desplazar la página hacia el
     // costado. scrollWidth solo puede dar falsos positivos (drawers cerrados fuera de pantalla
@@ -146,17 +150,20 @@ async function medirOverflow(page) {
       }
     }
     return { overflow, culpables };
-  });
+  }, ignorar);
 }
 
 async function chequearOverflow(page, site, lista, dispositivo) {
   const problemas = [];
   for (const { nombre, url } of lista) {
     await visitar(page, url);
-    const { overflow, culpables } = await medirOverflow(page);
+    const { overflow, culpables } = await medirOverflow(page, site.overflowIgnorar || []);
     if (overflow > TOLERANCIA_OVERFLOW_PX) {
       problemas.push(`${nombre}: ${overflow}px de overflow (${url})${culpables.length ? ` → ${culpables.join(', ')}` : ''}`);
     }
+  }
+  if (site.overflowIgnorar?.length) {
+    test.info().annotations.push({ type: 'info', description: `Overflow: no se midió ${site.overflowIgnorar.join(', ')} en ${site.name} (desborde conocido e informado).` });
   }
   expect(problemas, `Overflow horizontal en ${dispositivo} en ${site.name}:\n${problemas.map((p) => `  • ${p}`).join('\n')}`).toHaveLength(0);
 }

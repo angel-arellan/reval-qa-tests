@@ -23,8 +23,12 @@
 //   catálogo, PDP+carrito+checkout, login y políticas (son paths de e-commerce que no existen
 //   en un sitio sin tienda) y solo corre Home+Header y el chequeo responsive de mobile.
 //   No hace falta completar `search`, `collection`, `pdp` ni `cart` en ese caso.
+// - pausado: '<motivo>' (opcional) — saca el sitio de todas las corridas (suites, Lighthouse,
+//   seguridad e informe semanal) sin borrar su config. Para reactivarlo, borrar la línea.
+// - overflowIgnorar: ['<selector>'] (opcional) — elementos con un desborde horizontal ya
+//   conocido e informado al cliente, que los chequeos de overflow no miden (queda anotado).
 
-module.exports = [
+const sitios = [
   {
     id: 'SWISSGEAR_COM',
     name: 'SwissGear US',
@@ -55,7 +59,9 @@ module.exports = [
     pdp: {
       path: '/products/energie-3-piece-spinner-set',
       variantType: 'radio-label',
-      variantInputSelector: 'form[action="/cart/add"] input.product__swatch-input[type="radio"]',
+      // Desde dic-2026 los colores ya no están dentro del form de /cart/add: se toman los del
+      // producto principal (name "color-option-template--…__main-…").
+      variantInputSelector: 'input.product__swatch-input[type="radio"][name*="__main"]',
       quantitySelector: null,
       addToCartSelector: 'button[js-add-to-cart]',
     },
@@ -91,9 +97,14 @@ module.exports = [
       },
     },
     pdp: {
-      path: null, // no hay un handle multi-variante confirmado; se llega vía búsqueda
+      // Producto fijo multi-color (16 colores). Antes se llegaba vía búsqueda y el primer
+      // resultado podía ser un producto agotado en todos los colores (Cecil, dic-2026). Si este
+      // se agota, pathPdpDisponible toma el primero con stock de la colección.
+      path: '/products/1900-scansmart-laptop-backpack',
       variantType: 'radio-label',
-      variantInputSelector: 'form[action="/cart/add"] input.product__swatch-input[type="radio"]',
+      // Desde dic-2026 los colores ya no están dentro del form de /cart/add: se toman los del
+      // producto principal (name "color-option-template--…__main-…").
+      variantInputSelector: 'input.product__swatch-input[type="radio"][name*="__main"]',
       quantitySelector: null,
       addToCartSelector: 'button[js-main-add-to-cart], button[js-add-to-cart]',
     },
@@ -160,6 +171,10 @@ module.exports = [
     // elegir talla y no se puede clickear. No es un problema del test. Deshabilitado hasta
     // que se corrija en el sitio.
     knownProductionBug: 'Bug real de producción en lussocloud.com: error de JS en vendor.js deja el botón Add to Cart inclickeable (rect 0x0) tras elegir variante.',
+    // Desde el 28-nov-2026 el carrusel de recomendaciones de Rebuy del home es 20px más ancho que
+    // la pantalla y la página se corre 10px de costado en celular y tablet. Hallazgo informado;
+    // con OK del usuario (07-dic) no se mide para que no tape otros desbordes nuevos.
+    overflowIgnorar: ['.rebuy-product-grid'],
     header: {
       hasMegaMenu: true,
       openMethod: 'hover', // el ítem del menú ahora es un link: abre el mega menú al pasar el mouse y el click navega a /pages/comfy-collab
@@ -203,6 +218,10 @@ module.exports = [
     id: 'MARMOT_AR',
     name: 'Marmot Argentina',
     baseUrl: 'https://marmot.com.ar',
+    // Desde el 02-dic-2026 Shopify responde «This store is unavailable» (HTTP 423) en todo el
+    // dominio y en el myshopify: la tienda está pausada o cerrada. Pausada con OK del usuario
+    // (07-dic); borrar esta línea cuando vuelva.
+    pausado: 'Tienda no disponible en Shopify (HTTP 423) desde el 02-dic-2026',
     search: { term: 'campera' },
     header: {
       hasMegaMenu: true,
@@ -702,3 +721,5 @@ module.exports = [
     header: { hasMegaMenu: false },
   },
 ];
+
+module.exports = sitios.filter((s) => !s.pausado);
