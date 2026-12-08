@@ -12,8 +12,16 @@
 //   --enviar     manda el mail. Sin esto solo deja los PDF y el mail en HTML en la carpeta.
 //   --simular-resoluciones  (vista previa) lista las pantallas de la suite multi-resolución
 //                aunque todavía no tenga corridas en el período.
+//   --slack      en vez del mail interno, manda al canal de Slack de los PM un mensaje por
+//                proyecto con su resumen y su PDF, en el idioma del cliente (idiomas en
+//                tests/config/reporte.js). Ver .github/workflows/informe-clientes-slack.yml.
+//   --sin-enviar (con --slack) arma los PDF y los mensajes en la carpeta pero no los manda.
 // Env: GITHUB_TOKEN, GITHUB_REPOSITORY; para enviar: MAIL_USERNAME, MAIL_PASSWORD (contraseña
 // de aplicación de Gmail), REPORTE_DESTINATARIOS (separados por coma), REPORTE_FIRMA.
+// Para Slack: SLACK_BOT_TOKEN (app con permisos chat:write y files:write, invitada al canal),
+// SLACK_CANAL (ID del canal), REPORTE_FIRMA_EN (firma en inglés, opcional).
+//
+// El mail interno y sus PDF van siempre en español, igual que antes.
 //
 // Cómo se interpreta cada corrida de un job (ver los workflows):
 // - ok: pasó todo en la primera pasada.
@@ -43,6 +51,14 @@ const TZ = 'America/Argentina/Buenos_Aires';
 const FIRMA = process.env.REPORTE_FIRMA || 'Equipo de QA · LATECH';
 const MAX_LOGS = 120;
 
+// Idioma del texto que se está armando. El mail interno y sus PDF van siempre en español; para
+// Slack cada proyecto va en el idioma de su cliente (cfg.idiomas). L('texto', 'text') elige.
+let IDIOMA = 'es';
+const L = (es, en) => (IDIOMA === 'en' ? en : es);
+const LOCALE = () => L('es-AR', 'en-US');
+const firma = () => L(FIRMA, process.env.REPORTE_FIRMA_EN || 'QA Team · LATECH');
+const idiomaDe = (p) => (cfg.idiomas || {})[p.id] || 'es';
+
 // Frecuencia programada de cada workflow (en horas), para comparar rondas previstas vs reales.
 const FRECUENCIA_HORAS = {
   'playwright.yml': 1,
@@ -65,10 +81,12 @@ const ENVIAR = args.includes('--enviar');
 // Solo para vistas previas: muestra la lista de pantallas de la suite multi-resolución aunque
 // todavía no haya corrido en el período.
 const SIMULAR_RESOLUCIONES = args.includes('--simular-resoluciones');
+const SLACK = args.includes('--slack');
+const SIN_ENVIAR = args.includes('--sin-enviar');
 
 const esc = (t) => String(t ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 const normalizar = (t) => (t || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]/g, '');
-const plural = (n, uno, varios) => `${n.toLocaleString('es-AR')} ${n === 1 ? uno : varios}`;
+const plural = (n, uno, varios) => `${n.toLocaleString(LOCALE())} ${n === 1 ? uno : varios}`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function partes(d) {
@@ -78,8 +96,17 @@ function partes(d) {
     }).formatToParts(d).map((p) => [p.type, p.value])
   );
 }
-const diaMes = (d) => { const p = partes(d); return `${p.day}/${p.month}`; };
-const fechaHora = (d) => { const p = partes(d); return `${p.weekday} ${p.day}/${p.month}, ${p.hour}:${p.minute} h`; };
+const diaMes = (d) => {
+  if (IDIOMA === 'en') return d.toLocaleDateString('en-US', { timeZone: TZ, month: 'short', day: 'numeric' });
+  const p = partes(d); return `${p.day}/${p.month}`;
+};
+const fechaHora = (d) => {
+  if (IDIOMA === 'en') {
+    const dia = d.toLocaleDateString('en-US', { timeZone: TZ, weekday: 'long', month: 'short', day: 'numeric' });
+    return `${dia}, ${d.toLocaleTimeString('en-US', { timeZone: TZ, hour: 'numeric', minute: '2-digit' })} (Argentina time)`;
+  }
+  const p = partes(d); return `${p.weekday} ${p.day}/${p.month}, ${p.hour}:${p.minute} h`;
+};
 
 function periodo() {
   const ahora = new Date();
@@ -130,24 +157,36 @@ function contadorPorPrefijo(prefijo, filtroArchivo, sinCompra) {
 function revisamosTienda(site) {
   const filas = [];
   const tienda = site.ecommerce !== false;
-  filas.push(['inicio', 'Página de inicio y menú', site.header?.hasMegaMenu
-    ? 'La página carga sin errores, se ven el logo y el pie de página, y el menú principal se despliega y lleva a una categoría.'
-    : 'La página carga sin errores, se ven el logo y el pie de página, y los links del menú llevan a su sección.']);
+  filas.push(['inicio', L('Página de inicio y menú', 'Home page and menu'), site.header?.hasMegaMenu
+    ? L('La página carga sin errores, se ven el logo y el pie de página, y el menú principal se despliega y lleva a una categoría.',
+      'The page loads without errors, the logo and footer are visible, and the main menu opens and leads to a category.')
+    : L('La página carga sin errores, se ven el logo y el pie de página, y los links del menú llevan a su sección.',
+      'The page loads without errors, the logo and footer are visible, and the menu links lead to their sections.')]);
   if (tienda) {
-    filas.push(['buscador', 'Buscador', `Buscamos un producto (por ejemplo «${site.search?.term}») y verificamos que aparezcan resultados y que se pueda entrar a uno.`]);
-    filas.push(['catalogo', 'Catálogo y filtros', site.collection?.filters?.enabled
-      ? 'Una categoría muestra productos, se aplica un filtro (talle, color, tipo, etc.) y se abre un producto.'
-      : 'Una categoría muestra productos y se puede abrir uno.']);
+    filas.push(['buscador', L('Buscador', 'Search'), L(
+      `Buscamos un producto (por ejemplo «${site.search?.term}») y verificamos que aparezcan resultados y que se pueda entrar a uno.`,
+      `We search for a product (for example “${site.search?.term}”) and check that results appear and that one can be opened.`)]);
+    filas.push(['catalogo', L('Catálogo y filtros', 'Catalog and filters'), site.collection?.filters?.enabled
+      ? L('Una categoría muestra productos, se aplica un filtro (talle, color, tipo, etc.) y se abre un producto.',
+        'A category shows products, a filter is applied (size, color, type, etc.) and a product is opened.')
+      : L('Una categoría muestra productos y se puede abrir uno.', 'A category shows products and one can be opened.')]);
     if (!site.knownProductionBug) {
-      filas.push(['compra', 'Producto, carrito y checkout', 'Elegimos una variante, agregamos al carrito, cambiamos la cantidad y llegamos hasta la página de pago. Nunca se completa una compra.']);
+      filas.push(['compra', L('Producto, carrito y checkout', 'Product, cart and checkout'), L(
+        'Elegimos una variante, agregamos al carrito, cambiamos la cantidad y llegamos hasta la página de pago. Nunca se completa una compra.',
+        'We choose a variant, add it to the cart, change the quantity and go all the way to the payment page. A purchase is never completed.')]);
     }
-    filas.push(['cuenta', 'Cuenta de cliente y páginas legales', 'El ingreso a la cuenta, los términos y condiciones y la política de privacidad cargan bien.']);
+    filas.push(['cuenta', L('Cuenta de cliente y páginas legales', 'Customer account and legal pages'), L(
+      'El ingreso a la cuenta, los términos y condiciones y la política de privacidad cargan bien.',
+      'The account login, the terms and conditions and the privacy policy load correctly.')]);
   }
-  filas.push(['celular', 'Celulares y tablets', tienda
-    ? 'En celular el menú se abre, la ficha de producto muestra foto, precio y botón de compra, y nada se sale de la pantalla.'
-    : 'En celular el menú se abre y nada se sale de la pantalla.']);
-  filas.push(['tecnico', 'Salud técnica', 'Sin errores en el código del sitio, links rotos, imágenes caídas ni textos mal cargados, y la página de «no encontrado» funciona.']);
-  return [...filas, ...((cfg.revisamosExtra || {})[site.id] || [])];
+  filas.push(['celular', L('Celulares y tablets', 'Phones and tablets'), tienda
+    ? L('En celular el menú se abre, la ficha de producto muestra foto, precio y botón de compra, y nada se sale de la pantalla.',
+      'On mobile the menu opens, the product page shows the photo, price and buy button, and nothing overflows the screen.')
+    : L('En celular el menú se abre y nada se sale de la pantalla.', 'On mobile the menu opens and nothing overflows the screen.')]);
+  filas.push(['tecnico', L('Salud técnica', 'Technical health'), L(
+    'Sin errores en el código del sitio, links rotos, imágenes caídas ni textos mal cargados, y la página de «no encontrado» funciona.',
+    'No errors in the site code, broken links, missing images or badly loaded text, and the “page not found” page works.')]);
+  return [...filas, ...((IDIOMA === 'en' && (cfg.revisamosExtraEn || {})[site.id]) || (cfg.revisamosExtra || {})[site.id] || [])];
 }
 
 function proyectos() {
@@ -324,6 +363,25 @@ const NOMBRE_AREA = {
   inicio: 'página de inicio y menú', buscador: 'buscador', catalogo: 'catálogo y filtros', compra: 'carrito y checkout',
   cuenta: 'cuenta de cliente', contacto: 'formulario de contacto', celular: 'celulares y tablets', tecnico: 'salud técnica', admin: 'panel de administración', otro: 'pruebas generales',
 };
+const TEXTO_AREA_EN = {
+  inicio: 'The home page or the main menu did not work as expected.',
+  buscador: 'The search returned no results or did not let us open a product.',
+  catalogo: 'The category page or the filters did not respond correctly.',
+  compra: 'We could not complete the journey to the payment page (add to cart, cart or checkout).',
+  cuenta: 'The account login or one of the legal pages did not load.',
+  celular: 'On phones or tablets, part of the store was not displayed correctly.',
+  tecnico: 'We detected technical errors (files, links or images that did not load).',
+  admin: 'A section of the admin panel did not load correctly.',
+  contacto: 'The contact form was not displayed correctly.',
+  otro: 'One of the automated tests did not pass.',
+};
+const NOMBRE_AREA_EN = {
+  inicio: 'home page and menu', buscador: 'search', catalogo: 'catalog and filters', compra: 'cart and checkout',
+  cuenta: 'customer account', contacto: 'contact form', celular: 'phones and tablets', tecnico: 'technical health', admin: 'admin panel', otro: 'general tests',
+};
+const nombreArea = (a) => L(NOMBRE_AREA, NOMBRE_AREA_EN)[a];
+const textoArea = (a) => L(TEXTO_AREA, TEXTO_AREA_EN)[a];
+const yy = () => L(' y ', ' and ');
 
 const motivos0 = (inc) => [...inc.tests.values()];
 const diaISO = (d) => { const x = partes(d); return `${x.year}-${x.month.padStart(2, '0')}-${x.day.padStart(2, '0')}`; };
@@ -468,44 +526,55 @@ const delCliente = (p) => p.incidentes.filter((i) => i.causa === 'sitio');
 function estadoProyecto(p) {
   const abiertos = delCliente(p).filter((i) => !i.fin);
   const resueltos = delCliente(p).filter((i) => i.fin);
-  const areas = (lista) => [...new Set(lista.flatMap((i) => i.areas.map((a) => NOMBRE_AREA[a])))].join(', ');
+  const areas = (lista) => [...new Set(lista.flatMap((i) => i.areas.map((a) => nombreArea(a))))].join(', ');
   if (!p.stats.rondas) {
-    return { clase: 'gris', etiqueta: 'Recién sumado', resumen: 'Este sitio se sumó al monitoreo esta semana. Desde la próxima, el informe incluye la semana completa de pruebas.' };
+    return { clase: 'gris', etiqueta: L('Recién sumado', 'Just added'), resumen: L(
+      'Este sitio se sumó al monitoreo esta semana. Desde la próxima, el informe incluye la semana completa de pruebas.',
+      'This site joined the monitoring this week. From next week on, the report covers the full week of testing.') };
   }
   if (abiertos.some((i) => i.caida)) {
-    return { clase: 'rojo', etiqueta: 'Requiere atención', resumen: `Hay un problema abierto en ${areas(abiertos.filter((i) => i.caida))}: la página no estaba cargando al cierre del informe. Lo estamos siguiendo.` };
+    return { clase: 'rojo', etiqueta: L('Requiere atención', 'Needs attention'), resumen: L(
+      `Hay un problema abierto en ${areas(abiertos.filter((i) => i.caida))}: la página no estaba cargando al cierre del informe. Lo estamos siguiendo.`,
+      `There is an open issue in ${areas(abiertos.filter((i) => i.caida))}: the page was not loading when this report was closed. We are following it up.`) };
   }
   if (abiertos.length) {
     return {
       clase: 'amarillo',
-      etiqueta: 'En revisión',
+      etiqueta: L('En revisión', 'Under review'),
       revisar: true,
-      resumen: `Desde el ${diaMes(abiertos[0].inicio)} una de las pruebas de ${areas(abiertos)} empezó a fallar. Puede ser un cambio en el diseño del sitio o una falla real: lo estamos revisando.`,
+      resumen: L(
+        `Desde el ${diaMes(abiertos[0].inicio)} una de las pruebas de ${areas(abiertos)} empezó a fallar. Puede ser un cambio en el diseño del sitio o una falla real: lo estamos revisando.`,
+        `Since ${diaMes(abiertos[0].inicio)} one of the ${areas(abiertos)} tests has been failing. It may be a change in the site design or a real issue: we are looking into it.`),
     };
   }
   if (resueltos.length) {
     return {
       clase: 'amarillo',
-      etiqueta: 'Con observaciones',
-      resumen: `La semana tuvo ${plural(resueltos.length, 'interrupción', 'interrupciones')} en ${areas(resueltos)}, ya ${resueltos.length === 1 ? 'solucionada' : 'solucionadas'}. Fuera de eso, todo funcionó con normalidad.`,
+      etiqueta: L('Con observaciones', 'With observations'),
+      resumen: L(
+        `La semana tuvo ${plural(resueltos.length, 'interrupción', 'interrupciones')} en ${areas(resueltos)}, ya ${resueltos.length === 1 ? 'solucionada' : 'solucionadas'}. Fuera de eso, todo funcionó con normalidad.`,
+        `The week had ${plural(resueltos.length, 'interruption', 'interruptions')} in ${areas(resueltos)}, already resolved. Apart from that, everything worked normally.`),
     };
   }
-  return { clase: 'verde', etiqueta: 'Funcionando bien', resumen: 'Semana sin novedades: todo funcionó con normalidad en todas las pruebas.' };
+  return { clase: 'verde', etiqueta: L('Funcionando bien', 'Working well'), resumen: L(
+    'Semana sin novedades: todo funcionó con normalidad en todas las pruebas.',
+    'An uneventful week: everything worked normally in every test.') };
 }
 
 function textoIncidente(inc) {
-  const base = inc.areas.map((a) => TEXTO_AREA[a]).join(' ');
-  return inc.dispositivos.length ? `${base} Se vio en: ${inc.dispositivos.join(', ')}.` : base;
+  const base = inc.areas.map((a) => textoArea(a)).join(' ');
+  const dispositivos = inc.dispositivos.map((d) => d.replace(/^Escritorio /, L('Escritorio ', 'Desktop ')));
+  return dispositivos.length ? `${base} ${L('Se vio en', 'Seen on')}: ${dispositivos.join(', ')}.` : base;
 }
 
 function pantallasProbadas(p) {
   if (p.interno) return [];
-  const lista = ['Escritorio 1280×720'];
+  const lista = [L('Escritorio 1280×720', 'Desktop 1280×720')];
   if (p.site) lista.push('iPhone 13 (390×664)', 'iPad Mini (768×1024)');
   const tieneResoluciones = SIMULAR_RESOLUCIONES
     ? p.suites.some((s) => s.clave === 'resoluciones' && s.cantidad)
     : (p.stats.porSuite.resoluciones?.rondas || 0) > 0;
-  if (tieneResoluciones) lista.push(...resoluciones.map((r) => r.nombre));
+  if (tieneResoluciones) lista.push(...resoluciones.map((r) => r.nombre.replace(/^Escritorio /, L('Escritorio ', 'Desktop '))));
   return lista;
 }
 
@@ -552,7 +621,7 @@ const ESTILOS = `
 
 const clasePuntaje = (n) => (n >= 90 ? 'verde' : n >= 50 ? 'amarillo' : 'rojo');
 const puntaje = (n) => (typeof n === 'number' ? `<span class="puntaje ${clasePuntaje(n)}">${n}</span>` : '<span class="nota-chica">—</span>');
-const segundos = (ms) => (typeof ms === 'number' ? `${(ms / 1000).toLocaleString('es-AR', { maximumFractionDigits: 1 })} s` : '—');
+const segundos = (ms) => (typeof ms === 'number' ? `${(ms / 1000).toLocaleString(LOCALE(), { maximumFractionDigits: 1 })} s` : '—');
 
 function htmlLighthouse(p) {
   const lh = p.lighthouse;
@@ -561,44 +630,72 @@ function htmlLighthouse(p) {
   const e = lh.escritorio || {};
   const fila = (titulo, clave, explicacion) => `<tr><td class="area">${titulo}<div class="nota-chica" style="font-weight:400">${explicacion}</div></td><td class="num">${puntaje(c[clave])}</td><td class="num">${puntaje(e[clave])}</td></tr>`;
   return `
-    <h2>Velocidad y calidad del sitio (Google Lighthouse)</h2>
+    <h2>${L('Velocidad y calidad del sitio (Google Lighthouse)', 'Site speed and quality (Google Lighthouse)')}</h2>
     <table>
-      <thead><tr><th>Indicador (de 0 a 100)</th><th style="text-align:center">Celular</th><th style="text-align:center">Escritorio</th></tr></thead>
+      <thead><tr><th>${L('Indicador (de 0 a 100)', 'Metric (0 to 100)')}</th><th style="text-align:center">${L('Celular', 'Mobile')}</th><th style="text-align:center">${L('Escritorio', 'Desktop')}</th></tr></thead>
       <tbody>
-        ${fila('Rendimiento', 'rendimiento', 'Qué tan rápido carga la página y responde al usarla.')}
-        ${fila('Accesibilidad', 'accesibilidad', 'Qué tan fácil es de usar para todas las personas: contraste, textos para lectores de pantalla, navegación con teclado.')}
-        ${fila('Buenas prácticas', 'buenasPracticas', 'Si el sitio sigue las recomendaciones técnicas actuales de la web.')}
-        ${fila('SEO', 'seo', 'Si Google y otros buscadores pueden leer e indexar bien la página.')}
-        <tr><td class="area">Tiempo hasta ver el contenido principal<div class="nota-chica" style="font-weight:400">Cuánto tarda en aparecer lo más importante de la página (imagen o texto principal).</div></td><td class="num"><b>${segundos(c.lcpMs)}</b></td><td class="num"><b>${segundos(e.lcpMs)}</b></td></tr>
+        ${fila(L('Rendimiento', 'Performance'), 'rendimiento', L('Qué tan rápido carga la página y responde al usarla.', 'How fast the page loads and responds when used.'))}
+        ${fila(L('Accesibilidad', 'Accessibility'), 'accesibilidad', L('Qué tan fácil es de usar para todas las personas: contraste, textos para lectores de pantalla, navegación con teclado.', 'How easy it is for everyone to use: contrast, text for screen readers, keyboard navigation.'))}
+        ${fila(L('Buenas prácticas', 'Best practices'), 'buenasPracticas', L('Si el sitio sigue las recomendaciones técnicas actuales de la web.', 'Whether the site follows current web technical recommendations.'))}
+        ${fila('SEO', 'seo', L('Si Google y otros buscadores pueden leer e indexar bien la página.', 'Whether Google and other search engines can read and index the page properly.'))}
+        <tr><td class="area">${L('Tiempo hasta ver el contenido principal', 'Time to show the main content')}<div class="nota-chica" style="font-weight:400">${L('Cuánto tarda en aparecer lo más importante de la página (imagen o texto principal).', 'How long it takes for the most important part of the page (main image or text) to appear.')}</div></td><td class="num"><b>${segundos(c.lcpMs)}</b></td><td class="num"><b>${segundos(e.lcpMs)}</b></td></tr>
       </tbody>
     </table>
-    <p class="nota-chica">Medido sobre la página de inicio con Google Lighthouse, la misma herramienta de PageSpeed Insights. Es la mediana de las mediciones diarias de la semana. Verde: 90 a 100 · Amarillo: 50 a 89 · Rojo: menos de 50. En celular el puntaje siempre es más bajo, porque Google simula un teléfono de gama media con conexión móvil.</p>`;
+    <p class="nota-chica">${L(
+      'Medido sobre la página de inicio con Google Lighthouse, la misma herramienta de PageSpeed Insights. Es la mediana de las mediciones diarias de la semana. Verde: 90 a 100 · Amarillo: 50 a 89 · Rojo: menos de 50. En celular el puntaje siempre es más bajo, porque Google simula un teléfono de gama media con conexión móvil.',
+      'Measured on the home page with Google Lighthouse, the same tool behind PageSpeed Insights. It is the median of the daily measurements of the week. Green: 90 to 100 · Yellow: 50 to 89 · Red: below 50. The mobile score is always lower, because Google simulates a mid-range phone on a mobile connection.')}</p>`;
 }
 
 function htmlSeguridad(p) {
   const s = p.seguridad;
   if (!s) return '';
-  const fila = (ok, titulo, texto) => `<tr><td class="area">${titulo}</td><td>${texto}</td><td class="res">${ok === null ? '<span class="nota-chica">Sin datos</span>' : ok ? '<span class="ok">Correcto</span>' : '<span class="warn">A mejorar</span>'}</td></tr>`;
+  const fila = (ok, titulo, texto) => `<tr><td class="area">${titulo}</td><td>${texto}</td><td class="res">${ok === null ? `<span class="nota-chica">${L('Sin datos', 'No data')}</span>` : ok ? `<span class="ok">${L('Correcto', 'OK')}</span>` : `<span class="warn">${L('A mejorar', 'To improve')}</span>`}</td></tr>`;
   const cert = s.certificado || {};
-  const vence = cert.vence ? new Date(cert.vence).toLocaleDateString('es-AR', { timeZone: TZ }) : null;
+  const vence = cert.vence ? new Date(cert.vence).toLocaleDateString(LOCALE(), IDIOMA === 'en' ? { timeZone: TZ, month: 'short', day: 'numeric', year: 'numeric' } : { timeZone: TZ }) : null;
   const cab = s.cabeceras || {};
   const protecciones = [cab.hsts, cab.noSniff, cab.antiEmbebido].filter(Boolean).length;
   const est = s.estabilidadSemana || {};
+  const tls = cert.tls ? ` (${esc(cert.tls.replace('TLSv', 'TLS '))})` : '';
   return `
-    <h2>Seguridad y estabilidad</h2>
-    <table><thead><tr><th>Control</th><th>Qué revisamos</th><th>Resultado</th></tr></thead><tbody>
-      ${fila(cert.valido ? (cert.dias === null || cert.dias > 14) : false, 'Certificado de seguridad', `El «candado» del navegador: la conexión está cifrada${cert.tls ? ` (${esc(cert.tls.replace('TLSv', 'TLS '))})` : ''} y el certificado es válido${vence ? ` hasta el ${esc(vence)}` : ''}.`)}
-      ${fila(s.httpsForzado, 'Conexión siempre segura', 'Quien entra por una dirección sin «s» (http) es llevado automáticamente a la segura (https).')}
-      ${fila(protecciones === 3, 'Protecciones del navegador', `El sitio le pide al navegador usar siempre conexión segura, no dejar que otras páginas lo muestren adentro y no interpretar archivos de forma insegura (${protecciones} de 3 activas).`)}
-      ${fila(!(s.archivosExpuestos || []).length, 'Archivos internos protegidos', 'No hay archivos de configuración del servidor a la vista del público.')}
-      ${fila(!s.contenidoMixto, 'Todo el contenido por conexión segura', 'Imágenes y programas de la página se cargan por conexión cifrada.')}
-      ${fila(est.visitas ? est.errores === 0 : null, 'Estabilidad del servidor', est.visitas ? `En ${est.visitas} visitas de control durante la semana, el sitio respondió en promedio en ${segundos(est.promedioMs)}${est.errores ? `, con ${est.errores} respuestas con error` : ', sin errores'}.` : 'Sin mediciones esta semana.')}
+    <h2>${L('Seguridad y estabilidad', 'Security and stability')}</h2>
+    <table><thead><tr><th>${L('Control', 'Check')}</th><th>${L('Qué revisamos', 'What we check')}</th><th>${L('Resultado', 'Result')}</th></tr></thead><tbody>
+      ${fila(cert.valido ? (cert.dias === null || cert.dias > 14) : false, L('Certificado de seguridad', 'Security certificate'), L(
+        `El «candado» del navegador: la conexión está cifrada${tls} y el certificado es válido${vence ? ` hasta el ${esc(vence)}` : ''}.`,
+        `The browser “padlock”: the connection is encrypted${tls} and the certificate is valid${vence ? ` until ${esc(vence)}` : ''}.`))}
+      ${fila(s.httpsForzado, L('Conexión siempre segura', 'Always-secure connection'), L(
+        'Quien entra por una dirección sin «s» (http) es llevado automáticamente a la segura (https).',
+        'Anyone entering through an address without the “s” (http) is automatically taken to the secure one (https).'))}
+      ${fila(protecciones === 3, L('Protecciones del navegador', 'Browser protections'), L(
+        `El sitio le pide al navegador usar siempre conexión segura, no dejar que otras páginas lo muestren adentro y no interpretar archivos de forma insegura (${protecciones} de 3 activas).`,
+        `The site tells the browser to always use a secure connection, not to let other pages display it inside them, and not to interpret files unsafely (${protecciones} of 3 active).`))}
+      ${fila(!(s.archivosExpuestos || []).length, L('Archivos internos protegidos', 'Internal files protected'), L(
+        'No hay archivos de configuración del servidor a la vista del público.',
+        'No server configuration files are publicly exposed.'))}
+      ${fila(!s.contenidoMixto, L('Todo el contenido por conexión segura', 'All content over a secure connection'), L(
+        'Imágenes y programas de la página se cargan por conexión cifrada.',
+        'Images and scripts on the page are loaded over an encrypted connection.'))}
+      ${fila(est.visitas ? est.errores === 0 : null, L('Estabilidad del servidor', 'Server stability'), est.visitas
+        ? L(`En ${est.visitas} visitas de control durante la semana, el sitio respondió en promedio en ${segundos(est.promedioMs)}${est.errores ? `, con ${est.errores} respuestas con error` : ', sin errores'}.`,
+          `In ${est.visitas} check visits during the week, the site responded in ${segundos(est.promedioMs)} on average${est.errores ? `, with ${est.errores} error responses` : ', with no errors'}.`)
+        : L('Sin mediciones esta semana.', 'No measurements this week.'))}
     </tbody></table>
-    <p class="nota-chica">Son controles pasivos, como los que hace un navegador al visitar el sitio: no se realizan ataques ni pruebas de carga, para no afectar a los compradores reales.</p>`;
+    <p class="nota-chica">${L(
+      'Son controles pasivos, como los que hace un navegador al visitar el sitio: no se realizan ataques ni pruebas de carga, para no afectar a los compradores reales.',
+      'These are passive checks, like the ones a browser makes when visiting the site: no attacks or load tests are run, so real shoppers are not affected.')}</p>`;
 }
 
 function htmlComoProbamos(p) {
   const tienda = p.site ? p.site.ecommerce !== false : !p.interno;
+  if (IDIOMA === 'en') {
+    return `
+    <h2>How we test</h2>
+    <ul class="como">
+      <li>A robot browses the site the way a customer would: it comes in, navigates the menu${tienda ? ', searches for products, uses the filters, opens product pages, adds to cart and goes all the way to the payment page' : ', opens each section and checks the contact form'}. <b>It never completes a purchase or submits forms.</b></li>
+      <li>The journey is repeated several times a day, every day, on computers, phones and tablets of different sizes.</li>
+      <li>If a test fails, it is repeated a few minutes later to rule out a momentary internet outage. If it is confirmed, the team is alerted instantly.</li>
+      <li>Once a day we measure speed with Google Lighthouse and review the site’s basic security.</li>
+    </ul>`;
+  }
   return `
     <h2>Cómo hacemos las pruebas</h2>
     <ul class="como">
@@ -612,14 +709,16 @@ function htmlComoProbamos(p) {
 function htmlProyecto(p, rango) {
   const est = estadoProyecto(p);
   const porArea = (clave) => delCliente(p).filter((i) => i.areas.includes(clave));
-  const filas = p.revisamos.map(([clave, titulo, texto, fijo]) => {
-    let res = '<span class="ok">Sin problemas</span>';
+  // Las filas de las tiendas se arman de nuevo para que salgan en el idioma del informe.
+  const revisamos = p.site ? revisamosTienda(p.site) : (IDIOMA === 'en' && p.revisamosEn) || p.revisamos;
+  const filas = revisamos.map(([clave, titulo, texto, fijo]) => {
+    let res = `<span class="ok">${L('Sin problemas', 'No issues')}</span>`;
     if (fijo) res = `<span style="color:#4b5363;font-weight:600">${esc(fijo)}</span>`;
-    else if (!p.stats.rondas) res = '<span style="color:#4b5363">Desde la próxima semana</span>';
+    else if (!p.stats.rondas) res = `<span style="color:#4b5363">${L('Desde la próxima semana', 'From next week')}</span>`;
     else {
       const incs = porArea(clave);
-      if (incs.some((i) => !i.fin)) res = incs.some((i) => !i.fin && i.caida) ? '<span class="bad">Con problemas</span>' : '<span class="warn">En revisión</span>';
-      else if (incs.length) res = `<span class="warn">${plural(incs.length, 'interrupción', 'interrupciones')}, ${incs.length === 1 ? 'solucionada' : 'solucionadas'}</span>`;
+      if (incs.some((i) => !i.fin)) res = incs.some((i) => !i.fin && i.caida) ? `<span class="bad">${L('Con problemas', 'With issues')}</span>` : `<span class="warn">${L('En revisión', 'Under review')}</span>`;
+      else if (incs.length) res = `<span class="warn">${L(`${plural(incs.length, 'interrupción', 'interrupciones')}, ${incs.length === 1 ? 'solucionada' : 'solucionadas'}`, `${plural(incs.length, 'interruption', 'interruptions')}, resolved`)}</span>`;
     }
     return `<tr><td class="area">${esc(titulo)}</td><td>${esc(texto)}</td><td class="res">${res}</td></tr>`;
   }).join('');
@@ -627,49 +726,50 @@ function htmlProyecto(p, rango) {
   const incidentes = delCliente(p).length
     ? delCliente(p).map((i) => `
       <div class="incidente">
-        <div><b>${esc(i.areas.map((a) => NOMBRE_AREA[a][0].toUpperCase() + NOMBRE_AREA[a].slice(1)).join(' y '))}</b></div>
-        <div class="cuando">Detectado: ${esc(fechaHora(i.inicio))} · ${i.fin ? `Solucionado: ${esc(fechaHora(i.fin))}` : `<span class="${i.caida ? 'bad' : 'warn'}">${i.caida ? 'Sigue abierto al cierre del informe' : 'En revisión'}</span>`}</div>
-        <div style="margin-top:4px">${esc(textoIncidente(i))}${!i.fin && !i.caida ? ' Puede deberse a un cambio en el diseño del sitio: lo estamos revisando para confirmar si afecta a los compradores.' : ''}</div>
+        <div><b>${esc(i.areas.map((a) => nombreArea(a)[0].toUpperCase() + nombreArea(a).slice(1)).join(yy()))}</b></div>
+        <div class="cuando">${L('Detectado', 'Detected')}: ${esc(fechaHora(i.inicio))} · ${i.fin ? `${L('Solucionado', 'Resolved')}: ${esc(fechaHora(i.fin))}` : `<span class="${i.caida ? 'bad' : 'warn'}">${i.caida ? L('Sigue abierto al cierre del informe', 'Still open when this report was closed') : L('En revisión', 'Under review')}</span>`}</div>
+        <div style="margin-top:4px">${esc(textoIncidente(i))}${!i.fin && !i.caida ? L(' Puede deberse a un cambio en el diseño del sitio: lo estamos revisando para confirmar si afecta a los compradores.', ' It may be due to a change in the site design: we are reviewing it to confirm whether it affects shoppers.') : ''}</div>
       </div>`).join('')
-    : '<p>No hubo incidentes en la semana.</p>';
+    : `<p>${L('No hubo incidentes en la semana.', 'There were no incidents this week.')}</p>`;
 
   const pantallas = pantallasProbadas(p);
   const pctOk = p.stats.rondas ? Math.round((1 - delCliente(p).reduce((n, i) => n + i.corridas.length, 0) / p.stats.rondas) * 1000) / 10 : null;
+  const nota = (IDIOMA === 'en' && (cfg.notasEn || {})[p.id]) || p.nota;
 
-  return `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Informe semanal · ${esc(p.nombre)}</title>${FUENTE_LINK}<style>${ESTILOS}</style></head><body>
-    <div class="cabecera">${logoSvg('logo-completo-azul', 24)}<span class="rotulo">Informe semanal de QA</span></div>
+  return `<!doctype html><html lang="${L('es', 'en')}"><head><meta charset="utf-8"><title>${L('Informe semanal', 'Weekly report')} · ${esc(p.nombre)}</title>${FUENTE_LINK}<style>${ESTILOS}</style></head><body>
+    <div class="cabecera">${logoSvg('logo-completo-azul', 24)}<span class="rotulo">${L('Informe semanal de QA', 'Weekly QA report')}</span></div>
     <h1>${esc(p.nombre)}</h1>
     <p class="sub">${esc(p.url)}</p>
     <div class="acento"></div>
-    <p class="sub">Semana del ${esc(diaMes(rango.desde))} al ${esc(diaMes(rango.hasta))} · <span class="estado ${est.clase}">${esc(est.etiqueta)}</span></p>
+    <p class="sub">${L(`Semana del ${esc(diaMes(rango.desde))} al ${esc(diaMes(rango.hasta))}`, `Week of ${esc(diaMes(rango.desde))} to ${esc(diaMes(rango.hasta))}`)} · <span class="estado ${est.clase}">${esc(est.etiqueta)}</span></p>
 
-    <div class="titulo-resumen">Resumen</div>
+    <div class="titulo-resumen">${L('Resumen', 'Summary')}</div>
     <div class="resumen">${esc(resumenEjecutivo(p).texto)}</div>
 
     <div class="cifras">
-      <div class="cifra"><b>${p.stats.rondas.toLocaleString('es-AR')}</b><span>rondas de prueba en la semana</span></div>
-      <div class="cifra"><b>${p.stats.pruebas.toLocaleString('es-AR')}</b><span>pruebas individuales realizadas</span></div>
-      <div class="cifra"><b>${pctOk === null ? '—' : `${pctOk.toLocaleString('es-AR')}%`}</b><span>de las rondas sin fallas</span></div>
-      ${pantallas.length ? `<div class="cifra"><b>${pantallas.length}</b><span>tamaños de pantalla y dispositivos</span></div>` : ''}
+      <div class="cifra"><b>${p.stats.rondas.toLocaleString(LOCALE())}</b><span>${L('rondas de prueba en la semana', 'test rounds this week')}</span></div>
+      <div class="cifra"><b>${p.stats.pruebas.toLocaleString(LOCALE())}</b><span>${L('pruebas individuales realizadas', 'individual tests run')}</span></div>
+      <div class="cifra"><b>${pctOk === null ? '—' : `${pctOk.toLocaleString(LOCALE())}%`}</b><span>${L('de las rondas sin fallas', 'of rounds with no failures')}</span></div>
+      ${pantallas.length ? `<div class="cifra"><b>${pantallas.length}</b><span>${L('tamaños de pantalla y dispositivos', 'screen sizes and devices')}</span></div>` : ''}
     </div>
 
     ${htmlComoProbamos(p)}
 
-    <h2>Qué revisamos y cómo salió</h2>
-    <table><thead><tr><th>Área</th><th>Qué verificamos</th><th>Resultado</th></tr></thead><tbody>${filas}</tbody></table>
+    <h2>${L('Qué revisamos y cómo salió', 'What we checked and how it went')}</h2>
+    <table><thead><tr><th>${L('Área', 'Area')}</th><th>${L('Qué verificamos', 'What we verify')}</th><th>${L('Resultado', 'Result')}</th></tr></thead><tbody>${filas}</tbody></table>
 
-    ${pantallas.length ? `<h2>Pantallas y dispositivos</h2><div class="chips">${pantallas.map((x) => `<span>${esc(x)}</span>`).join('')}</div>` : ''}
+    ${pantallas.length ? `<h2>${L('Pantallas y dispositivos', 'Screens and devices')}</h2><div class="chips">${pantallas.map((x) => `<span>${esc(x)}</span>`).join('')}</div>` : ''}
 
     ${htmlLighthouse(p)}
 
     ${htmlSeguridad(p)}
 
-    <h2>Novedades de la semana</h2>
+    <h2>${L('Novedades de la semana', 'This week’s updates')}</h2>
     ${incidentes}
 
-    ${p.nota ? `<h2>Para tener en cuenta</h2><div class="nota">${esc(p.nota)}</div>` : ''}
+    ${nota ? `<h2>${L('Para tener en cuenta', 'Please note')}</h2><div class="nota">${esc(nota)}</div>` : ''}
 
-    <div class="pie">${logoSvg('isologo-azul', 14)}<span>${esc(FIRMA)} · latechfactory.com</span></div>
+    <div class="pie">${logoSvg('isologo-azul', 14)}<span>${esc(firma())} · latechfactory.com</span></div>
   </body></html>`;
 }
 
@@ -678,41 +778,47 @@ function htmlProyecto(p, rango) {
 function resumenEjecutivo(p) {
   const est = estadoProyecto(p);
   const frases = [];
-  const sitio = p.site?.ecommerce === false || !p.site ? 'el sitio' : 'la tienda';
+  const sitio = p.site?.ecommerce === false || !p.site ? L('el sitio', 'the site') : L('la tienda', 'the store');
   if (!p.stats.rondas) {
     frases.push(est.resumen);
   } else {
     const abiertos = delCliente(p).filter((i) => !i.fin);
     const resueltos = delCliente(p).filter((i) => i.fin);
+    const pruebas = p.stats.pruebas.toLocaleString(LOCALE());
     frases.push(
       abiertos.length || resueltos.length
-        ? `Esta semana hicimos ${p.stats.pruebas.toLocaleString('es-AR')} pruebas automáticas sobre ${sitio}.`
-        : `Pasaron sin fallas las ${p.stats.pruebas.toLocaleString('es-AR')} pruebas automáticas de la semana.`
+        ? L(`Esta semana hicimos ${pruebas} pruebas automáticas sobre ${sitio}.`, `This week we ran ${pruebas} automated tests on ${sitio}.`)
+        : L(`Pasaron sin fallas las ${pruebas} pruebas automáticas de la semana.`, `All ${pruebas} automated tests of the week passed with no failures.`)
     );
     const pantallas = pantallasProbadas(p).length;
-    if (pantallas > 3) frases.push(`Se probó en computadoras, celulares y tablets (${pantallas} tamaños de pantalla).`);
-    else if (pantallas > 1) frases.push('Se probó en computadora, celular y tablet.');
-    for (const i of resueltos) frases.push(`Observación: el ${diaMes(i.inicio)} hubo una interrupción en ${i.areas.map((a) => NOMBRE_AREA[a]).join(' y ')}, ya solucionada.`);
+    if (pantallas > 3) frases.push(L(`Se probó en computadoras, celulares y tablets (${pantallas} tamaños de pantalla).`, `It was tested on computers, phones and tablets (${pantallas} screen sizes).`));
+    else if (pantallas > 1) frases.push(L('Se probó en computadora, celular y tablet.', 'It was tested on a computer, a phone and a tablet.'));
+    for (const i of resueltos) {
+      const que = i.areas.map((a) => nombreArea(a)).join(yy());
+      frases.push(L(`Observación: el ${diaMes(i.inicio)} hubo una interrupción en ${que}, ya solucionada.`, `Note: on ${diaMes(i.inicio)} there was an interruption in ${que}, already resolved.`));
+    }
     for (const i of abiertos) {
-      const que = i.areas.map((a) => NOMBRE_AREA[a]).join(' y ');
+      const que = i.areas.map((a) => nombreArea(a)).join(yy());
       frases.push(i.caida
-        ? `Atención: desde el ${diaMes(i.inicio)} hay un problema abierto en ${que} (la página no carga).`
-        : `En revisión: desde el ${diaMes(i.inicio)} falla la prueba de ${que}; puede ser un cambio en el diseño del sitio o una falla real.`);
+        ? L(`Atención: desde el ${diaMes(i.inicio)} hay un problema abierto en ${que} (la página no carga).`, `Attention: since ${diaMes(i.inicio)} there is an open issue in ${que} (the page does not load).`)
+        : L(`En revisión: desde el ${diaMes(i.inicio)} falla la prueba de ${que}; puede ser un cambio en el diseño del sitio o una falla real.`, `Under review: since ${diaMes(i.inicio)} the ${que} test has been failing; it may be a change in the site design or a real issue.`));
     }
   }
   const lh = p.lighthouse;
   if (lh?.escritorio?.rendimiento != null || lh?.celular?.rendimiento != null) {
     const partes = [];
-    if (lh.escritorio?.rendimiento != null) partes.push(`${lh.escritorio.rendimiento} en escritorio`);
-    if (lh.celular?.rendimiento != null) partes.push(`${lh.celular.rendimiento} en celular`);
-    frases.push(`Velocidad según Google: ${partes.join(' y ')}${lh.celular?.seo != null ? `; SEO ${lh.celular.seo}/100` : ''}.`);
+    if (lh.escritorio?.rendimiento != null) partes.push(L(`${lh.escritorio.rendimiento} en escritorio`, `${lh.escritorio.rendimiento} on desktop`));
+    if (lh.celular?.rendimiento != null) partes.push(L(`${lh.celular.rendimiento} en celular`, `${lh.celular.rendimiento} on mobile`));
+    frases.push(`${L('Velocidad según Google', 'Speed according to Google')}: ${partes.join(yy())}${lh.celular?.seo != null ? `; SEO ${lh.celular.seo}/100` : ''}.`);
   }
   const s = p.seguridad;
   if (s?.certificado) {
     const cab = s.cabeceras || {};
     const controles = [s.certificado.valido, s.httpsForzado, cab.hsts && cab.noSniff && cab.antiEmbebido, !(s.archivosExpuestos || []).length, !s.contenidoMixto];
     const ok = controles.filter(Boolean).length;
-    frases.push(`Seguridad: ${ok} de ${controles.length} controles correctos${s.certificado.valido ? ' y certificado vigente' : ''}.`);
+    frases.push(L(
+      `Seguridad: ${ok} de ${controles.length} controles correctos${s.certificado.valido ? ' y certificado vigente' : ''}.`,
+      `Security: ${ok} of ${controles.length} checks passed${s.certificado.valido ? ' and a valid certificate' : ''}.`));
   }
   return { est, texto: frases.join(' ') };
 }
@@ -786,6 +892,131 @@ function htmlInterno(lista, rango, pdfs, logo) {
 
 // ---------------------------------------------------------------------------------------------
 
+const nombreArchivo = (p) => p.nombre.replace(/[^\w\sáéíóúñÁÉÍÓÚÑ+.-]/g, '');
+
+// Arma el PDF de un proyecto en el idioma actual (IDIOMA) y devuelve su ruta.
+async function generarPdf(page, p, rango, base) {
+  const html = htmlProyecto(p, rango);
+  fs.writeFileSync(path.join(SALIDA, `${base}.html`), html);
+  await page.setContent(html, { waitUntil: 'networkidle', timeout: 30000 }).catch(() => page.setContent(html, { waitUntil: 'load' }));
+  await page.evaluate(() => document.fonts.ready).catch(() => {});
+  const destino = path.join(SALIDA, `${base}.pdf`);
+  await page.pdf({
+    path: destino,
+    format: 'A4',
+    printBackground: true,
+    displayHeaderFooter: true,
+    headerTemplate: '<div></div>',
+    footerTemplate: `<div style="width:100%;padding:0 15mm;font-family:Helvetica,Arial,sans-serif;font-size:7pt;color:${C.grisTexto};display:flex;justify-content:space-between;align-items:center"><span style="display:flex;align-items:center;gap:5px">${logoSvg('isologo-azul', 9)}LATECH · ${esc(p.nombre)}</span><span><span class="pageNumber"></span> / <span class="totalPages"></span></span></div>`,
+    margin: { top: '14mm', bottom: '18mm', left: '15mm', right: '15mm' },
+  });
+  return destino;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Slack: informe a clientes por proyecto, en el canal de los PM
+
+// Slack interpreta &, < y > como marcado propio.
+const slackEsc = (t) => String(t ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+async function slack(metodo, campos) {
+  for (let intento = 0; intento < 5; intento++) {
+    const r = await fetch(`https://slack.com/api/${metodo}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${process.env.SLACK_BOT_TOKEN}`, 'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8' },
+      body: new URLSearchParams(campos),
+    });
+    if (r.status === 429) {
+      await sleep((Number(r.headers.get('retry-after')) || 5) * 1000);
+      continue;
+    }
+    const d = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
+    if (d.ok) return d;
+    if (d.error === 'ratelimited') {
+      await sleep(5000);
+      continue;
+    }
+    throw new Error(`Slack respondió «${d.error}» en ${metodo}`);
+  }
+  throw new Error(`Slack no respondió en ${metodo}`);
+}
+
+// Sube un PDF al canal con el mensaje como comentario (API de subida de archivos de Slack).
+async function subirPdfSlack(canal, archivo, titulo, comentario) {
+  const datos = fs.readFileSync(archivo);
+  const { upload_url: url, file_id: id } = await slack('files.getUploadURLExternal', { filename: path.basename(archivo), length: String(datos.length) });
+  const r = await fetch(url, { method: 'POST', body: datos });
+  if (!r.ok) throw new Error(`Slack rechazó la subida de ${path.basename(archivo)} (HTTP ${r.status})`);
+  await slack('files.completeUploadExternal', { files: JSON.stringify([{ id, title: titulo }]), channel_id: canal, initial_comment: comentario });
+}
+
+// Un mensaje de introducción para los PM (en español) y después uno por proyecto con su resumen
+// y su PDF en el idioma del cliente, listos para reenviar. Si un proyecto está «En revisión» o
+// «Requiere atención», el mensaje arranca con un aviso en español para el PM.
+async function informeSlack(lista, rango) {
+  const canal = process.env.SLACK_CANAL;
+  if (!SIN_ENVIAR && (!process.env.SLACK_BOT_TOKEN || !canal)) throw new Error('Para mandar a Slack faltan SLACK_BOT_TOKEN o SLACK_CANAL.');
+  const elegidos = lista
+    .filter((p) => !(cfg.slackExcluir || []).includes(p.id))
+    .sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+
+  const { chromium } = require('@playwright/test');
+  const browser = await chromium.launch();
+  const page = await browser.newPage();
+  const envios = [];
+  const COLOR = { verde: '🟢', amarillo: '🟡', rojo: '🔴', gris: '⚪' };
+  try {
+    for (const p of elegidos) {
+      IDIOMA = idiomaDe(p);
+      const fecha = IDIOMA === 'en' ? diaISO(rango.hasta) : diaMes(rango.hasta).replace('/', '-');
+      const pdf = await generarPdf(page, p, rango, `${L('Informe QA', 'QA Report')} ${nombreArchivo(p)} ${fecha}`);
+      const { est, texto } = resumenEjecutivo(p);
+      const semana = L(`Semana del ${diaMes(rango.desde)} al ${diaMes(rango.hasta)}`, `Week of ${diaMes(rango.desde)} to ${diaMes(rango.hasta)}`);
+      const aviso = est.clase === 'rojo' || est.revisar
+        ? '⚠️ _Para el PM: revisar antes de reenviar. Hay una prueba fallando al cierre del informe que puede ser un cambio de diseño del sitio o una falla real._\n\n'
+        : '';
+      envios.push({
+        p,
+        pdf,
+        est,
+        titulo: `${p.nombre} · ${L('Informe semanal de QA', 'Weekly QA report')} · ${semana}`,
+        mensaje: `${aviso}*${slackEsc(p.nombre)}* · ${COLOR[est.clase]} ${slackEsc(est.etiqueta)}\n${slackEsc(semana)}\n\n${slackEsc(texto)}`,
+      });
+      console.log(`  • ${p.nombre} [${IDIOMA}]: ${est.etiqueta}`);
+    }
+  } finally {
+    IDIOMA = 'es';
+    await browser.close();
+  }
+
+  const conObs = envios.filter((e) => e.est.clase === 'rojo' || e.est.clase === 'amarillo').map((e) => e.p.nombre);
+  const aRevisar = envios.filter((e) => e.est.clase === 'rojo' || e.est.revisar).map((e) => e.p.nombre);
+  const intro = [
+    `*Informe semanal de QA · semana del ${diaMes(rango.desde)} al ${diaMes(rango.hasta)}*`,
+    `Abajo va un mensaje por proyecto con su resumen y su PDF, en el idioma del cliente, listos para reenviar (${envios.length} proyectos).`,
+    conObs.length ? `Con observaciones: ${slackEsc(conObs.join(', '))}. El resto funcionó bien toda la semana.` : 'Todos los proyectos funcionaron bien toda la semana.',
+    aRevisar.length ? `⚠️ Revisar antes de reenviar: ${slackEsc(aRevisar.join(', '))}.` : '',
+  ].filter(Boolean).join('\n');
+  fs.writeFileSync(path.join(SALIDA, 'slack-mensajes.md'), [intro, ...envios.map((e) => `---\n[${path.basename(e.pdf)}]\n${e.mensaje}`)].join('\n\n'));
+  console.log(`Listo: ${envios.length} PDF y slack-mensajes.md en ${SALIDA}`);
+  if (SIN_ENVIAR) return;
+
+  await slack('chat.postMessage', { channel: canal, text: intro, unfurl_links: 'false' });
+  const fallidos = [];
+  for (const e of envios) {
+    try {
+      await subirPdfSlack(canal, e.pdf, e.titulo, e.mensaje);
+    } catch (err) {
+      fallidos.push(`${e.p.nombre} (${err.message})`);
+    }
+    await sleep(1500); // para que los mensajes queden en orden
+  }
+  if (fallidos.length === envios.length) throw new Error(`No se pudo mandar ningún informe a Slack: ${fallidos[0]}`);
+  // Si fallaron algunos, no se corta: volver a correr mandaría de nuevo los que ya salieron.
+  if (fallidos.length) console.log(`::warning::No se pudieron mandar a Slack: ${fallidos.join('; ')}`);
+  console.log(`Slack: ${envios.length - fallidos.length} de ${envios.length} informes enviados.`);
+}
+
 async function main() {
   if (!TOKEN) throw new Error('Falta GITHUB_TOKEN (o GH_TOKEN) para leer las corridas de GitHub Actions.');
   const rango = periodo();
@@ -809,6 +1040,7 @@ async function main() {
     p.seguridad = calidad.seguridad[p.id] || null;
   }
   fs.mkdirSync(SALIDA, { recursive: true });
+  if (SLACK) return informeSlack(lista, rango);
 
   const { chromium } = require('@playwright/test');
   const browser = await chromium.launch();
@@ -816,22 +1048,7 @@ async function main() {
   const pdfs = [];
   const fechaArchivo = diaMes(rango.hasta).replace('/', '-');
   for (const p of lista) {
-    const html = htmlProyecto(p, rango);
-    const base = `Informe QA ${p.nombre.replace(/[^\w\sáéíóúñÁÉÍÓÚÑ+.-]/g, '')} ${fechaArchivo}`;
-    fs.writeFileSync(path.join(SALIDA, `${base}.html`), html);
-    await page.setContent(html, { waitUntil: 'networkidle', timeout: 30000 }).catch(() => page.setContent(html, { waitUntil: 'load' }));
-    await page.evaluate(() => document.fonts.ready).catch(() => {});
-    const destino = path.join(SALIDA, `${base}.pdf`);
-    await page.pdf({
-      path: destino,
-      format: 'A4',
-      printBackground: true,
-      displayHeaderFooter: true,
-      headerTemplate: '<div></div>',
-      footerTemplate: `<div style="width:100%;padding:0 15mm;font-family:Helvetica,Arial,sans-serif;font-size:7pt;color:${C.grisTexto};display:flex;justify-content:space-between;align-items:center"><span style="display:flex;align-items:center;gap:5px">${logoSvg('isologo-azul', 9)}LATECH · ${esc(p.nombre)}</span><span><span class="pageNumber"></span> / <span class="totalPages"></span></span></div>`,
-      margin: { top: '14mm', bottom: '18mm', left: '15mm', right: '15mm' },
-    });
-    pdfs.push(destino);
+    pdfs.push(await generarPdf(page, p, rango, `Informe QA ${nombreArchivo(p)} ${fechaArchivo}`));
     console.log(`  • ${p.nombre}: ${estadoProyecto(p).etiqueta} (${p.stats.rondas} rondas, ${p.incidentes.length} incidentes)`);
   }
   // Logo para el mail en PNG (Gmail y Outlook no muestran SVG), a 3x para pantallas retina.

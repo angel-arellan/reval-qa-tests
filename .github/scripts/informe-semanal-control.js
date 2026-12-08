@@ -9,6 +9,10 @@
 //    programadas quedan en cola (concurrency) y después ven que ya salió.
 // 3. Si es más tarde, sigue y se manda en el momento.
 //
+// También lo usa el informe a clientes por Slack (informe-clientes-slack.yml), con otro workflow,
+// otro título y otra hora: CONTROL_WORKFLOW, CONTROL_TITULOS (separados por coma) y CONTROL_HORA
+// (HH:MM de Argentina en que arranca a armarlo). Sin esas variables, todo queda como siempre.
+//
 // Prueba local sin esperar: AHORA=2026-11-23T06:10:00Z SIN_ESPERAR=1 GH_TOKEN=... \
 //   GITHUB_REPOSITORY=angel-arellan/reval-qa-tests node .github/scripts/informe-semanal-control.js
 
@@ -19,7 +23,13 @@ const REPO = process.env.GITHUB_REPOSITORY;
 const RUN_ID = Number(process.env.GITHUB_RUN_ID || 0);
 // Título de las corridas que mandan el informe a todos (run-name del workflow). Hasta el 17-nov
 // las corridas se titulaban con el nombre del workflow: se cuentan también.
-const TITULOS = ['Informe semanal', 'Informe semanal de QA por mail (lunes)'];
+const TITULOS = process.env.CONTROL_TITULOS
+  ? process.env.CONTROL_TITULOS.split(',').map((t) => t.trim())
+  : ['Informe semanal', 'Informe semanal de QA por mail (lunes)'];
+const WORKFLOW = process.env.CONTROL_WORKFLOW || 'reporte-semanal.yml';
+const HORA = process.env.CONTROL_HORA || '08:27';
+const [HH, MM] = HORA.split(':').map(Number);
+const ENVIO = `${String(HH).padStart(2, '0')}:${String(MM + 3).padStart(2, '0')}`; // tarda ~3 min en armarse
 const ESPERA_MAXIMA = 340 * 60e3; // el job tiene 360 min de límite
 
 // Lunes 00:00 de esta semana en Argentina (UTC-3, sin horario de verano), en milisegundos UTC.
@@ -30,7 +40,7 @@ function lunesDeEstaSemana(fecha) {
 }
 
 async function yaSalio(desde) {
-  const r = await fetch(`https://api.github.com/repos/${REPO}/actions/workflows/reporte-semanal.yml/runs?status=success&per_page=50`, {
+  const r = await fetch(`https://api.github.com/repos/${REPO}/actions/workflows/${WORKFLOW}/runs?status=success&per_page=50`, {
     headers: { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: 'application/vnd.github+json', 'User-Agent': 'informe-semanal-control' },
   });
   if (!r.ok) throw new Error(`GitHub respondió ${r.status} al listar las corridas del informe`);
@@ -50,18 +60,18 @@ function salida(clave, valor) {
     console.log('Ya no es lunes ni martes en Argentina: no se manda.');
     return salida('enviado', 'si');
   }
-  const objetivo = lunes + (8 * 60 + 27) * 60e3; // lunes 08:27 Argentina
+  const objetivo = lunes + (HH * 60 + MM) * 60e3; // lunes HORA Argentina
   const previos = await yaSalio(lunes);
   console.log(`Informes enviados desde el lunes ${new Date(lunes).toISOString()}: ${previos}`);
   if (previos > 0) return salida('enviado', 'si');
 
   const falta = objetivo - ahora().getTime();
-  if (falta <= 0) return console.log('Ya pasaron las 08:27 del lunes: se manda ahora.');
+  if (falta <= 0) return console.log(`Ya pasaron las ${HORA} del lunes: se manda ahora.`);
   if (falta > ESPERA_MAXIMA) {
-    console.log(`Faltan ${Math.round(falta / 60e3)} min para las 08:27: demasiado temprano, lo manda un horario posterior.`);
+    console.log(`Faltan ${Math.round(falta / 60e3)} min para las ${HORA}: demasiado temprano, lo manda un horario posterior.`);
     return salida('enviado', 'si');
   }
-  console.log(`Espero ${Math.round(falta / 60e3)} min, hasta las 08:27 (Argentina), para mandarlo 08:30.`);
+  console.log(`Espero ${Math.round(falta / 60e3)} min, hasta las ${HORA} (Argentina), para mandarlo ${ENVIO}.`);
   if (!process.env.SIN_ESPERAR) await new Promise((r) => setTimeout(r, falta));
   // Por si mientras tanto alguien lo mandó a mano.
   if ((await yaSalio(lunes)) > 0) return salida('enviado', 'si');

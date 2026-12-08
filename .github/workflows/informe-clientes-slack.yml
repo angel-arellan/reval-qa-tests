@@ -1,0 +1,101 @@
+name: Informe semanal a clientes por Slack (lunes)
+
+# Manda los lunes al canal de Slack de los PM un mensaje por proyecto con el resumen de la semana
+# anterior y su PDF, en el idioma del cliente (inglés o español, ver idiomas en
+# tests/config/reporte.js), para que cada PM lo revise y lo reenvíe a su cliente. Arriba de
+# todo va un mensaje para los PM, en español, con lo que conviene revisar antes de reenviar.
+# Es el mismo informe del mail interno (reporte-semanal.yml), que sigue igual y todo en español.
+# Solo lee resultados de GitHub Actions: no corre tests.
+#
+# Secret: SLACK_BOT_TOKEN_INFORMES (token «xoxb-» de una app de Slack con permisos chat:write y
+# files:write, invitada al canal). Variable: SLACK_CANAL_INFORMES (ID del canal, ej. C0123ABCD).
+# Mientras no estén configurados, la corrida avisa y no hace nada.
+#
+# Se manda los lunes a las 07:30 (Argentina), una sola vez. Igual que el mail interno: como
+# GitHub larga los horarios programados con demoras o no los larga, hay varios horarios desde la
+# madrugada; el primero espera hasta las 07:27 y lo manda (.github/scripts/informe-semanal-control.js)
+# y los demás ven que ya salió. Un envío manual sin opciones cuenta como el de la semana.
+# Los PDF NO se suben como artifact: el repo es público y son informes de clientes.
+
+run-name: ${{ (inputs.canal || inputs.ultimos_dias) && 'Informe clientes Slack (prueba)' || 'Informe clientes Slack' }}
+
+on:
+  schedule:
+    - cron: '57 5-9 * * 1' # lunes 02:57 a 06:57 (Argentina): espera y lo manda 07:30
+    - cron: '30 10 * * 1' # lunes 07:30
+    - cron: '17 11-23 * * 1' # respaldo: lunes 08:17 a 20:17
+    - cron: '17 0-14/2 * * 2' # respaldo: lunes 21:17 a martes 11:17
+  workflow_dispatch:
+    inputs:
+      canal:
+        description: 'Prueba: mandar a este canal de Slack (ID) en vez del de siempre'
+        required: false
+      ultimos_dias:
+        description: 'Usar los últimos N días hasta ahora en vez de la semana anterior completa (ej. 7)'
+        required: false
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: informe-clientes-slack
+  cancel-in-progress: false
+
+jobs:
+  informe:
+    name: Armar y mandar informes a Slack
+    runs-on: ubuntu-latest
+    # Hasta 6 h: la corrida de la madrugada espera hasta las 07:27 antes de armar el informe.
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ¿Está configurado Slack?
+        id: config
+        env:
+          TOKEN: ${{ secrets.SLACK_BOT_TOKEN_INFORMES }}
+          CANAL: ${{ inputs.canal || vars.SLACK_CANAL_INFORMES }}
+        run: |
+          if [ -z "$TOKEN" ] || [ -z "$CANAL" ]; then
+            echo "::warning::Falta configurar el secret SLACK_BOT_TOKEN_INFORMES o la variable SLACK_CANAL_INFORMES: no se manda nada."
+            echo "listo=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "listo=si" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: ¿Ya se mandó esta semana? (si es temprano, espera hasta las 07:30)
+        id: ya
+        if: github.event_name == 'schedule' && steps.config.outputs.listo == 'si'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTROL_WORKFLOW: informe-clientes-slack.yml
+          CONTROL_TITULOS: Informe clientes Slack
+          CONTROL_HORA: '07:27'
+        run: node .github/scripts/informe-semanal-control.js
+
+      - uses: actions/setup-node@v4
+        if: steps.config.outputs.listo == 'si' && steps.ya.outputs.enviado != 'si'
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install dependencies
+        if: steps.config.outputs.listo == 'si' && steps.ya.outputs.enviado != 'si'
+        run: npm ci || (sleep 20 && npm ci)
+
+      # Chromium se usa solo para convertir los informes a PDF.
+      - name: Install Chromium
+        if: steps.config.outputs.listo == 'si' && steps.ya.outputs.enviado != 'si'
+        run: bash .github/scripts/instalar-chromium.sh
+
+      - name: Armar y mandar informes
+        if: steps.config.outputs.listo == 'si' && steps.ya.outputs.enviado != 'si'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN_INFORMES }}
+          SLACK_CANAL: ${{ inputs.canal || vars.SLACK_CANAL_INFORMES }}
+          REPORTE_FIRMA: ${{ vars.REPORTE_FIRMA }}
+          REPORTE_FIRMA_EN: ${{ vars.REPORTE_FIRMA_EN }}
+          ULTIMOS: ${{ inputs.ultimos_dias }}
+        run: node .github/scripts/reporte-semanal.js --salida informe-clientes --slack ${ULTIMOS:+--ultimos $ULTIMOS}
