@@ -110,12 +110,14 @@ const fechaHora = (d) => {
 
 function periodo() {
   const ahora = new Date();
-  if (ULTIMOS) return { desde: new Date(ahora - ULTIMOS * 864e5), hasta: ahora };
+  // cierre: hasta dónde se miran las corridas posteriores a la semana, solo para saber si algo que
+  // seguía fallando el domingo ya se resolvió (o se ajustó la prueba) antes de mandar el informe.
+  if (ULTIMOS) return { desde: new Date(ahora - ULTIMOS * 864e5), hasta: ahora, cierre: ahora };
   // Lunes 00:00 de esta semana en Argentina (UTC-3, sin horario de verano) → semana anterior.
   const art = new Date(ahora.getTime() - 3 * 3600e3);
   const dow = (art.getUTCDay() + 6) % 7;
   const lunes = Date.UTC(art.getUTCFullYear(), art.getUTCMonth(), art.getUTCDate() - dow) + 3 * 3600e3;
-  return { desde: new Date(lunes - 7 * 864e5), hasta: new Date(lunes - 1000) };
+  return { desde: new Date(lunes - 7 * 864e5), hasta: new Date(lunes - 1000), cierre: ahora };
 }
 
 async function gh(ruta, { texto = false } = {}) {
@@ -391,9 +393,9 @@ async function recolectar(lista, rango) {
   const porJob = new Map(); // nombre de job → [{ run, job, estado }]
   const rondas = {}; // workflow → cantidad de corridas programadas
   for (const wf of workflows) {
-    const runs = await corridas(wf, rango);
+    const runs = await corridas(wf, { desde: rango.desde, hasta: rango.cierre || rango.hasta });
     if (runs === null) continue; // workflow nuevo que todavía no está en GitHub
-    rondas[wf] = runs.length;
+    rondas[wf] = runs.filter((r) => new Date(r.created_at) <= rango.hasta).length;
     const conJobs = await enParalelo(runs, 6, async (run) => ({
       run,
       jobs: (await gh(`/repos/${REPO}/actions/runs/${run.id}/jobs?per_page=100`))?.jobs || [],
@@ -403,7 +405,8 @@ async function recolectar(lista, rango) {
         // Multi-resolución: un job por tienda y resolución ("Resoluciones - <tienda> · <pantalla>").
         const clave = `${wf}::${wf === 'playwright-resoluciones.yml' ? job.name.replace(/ · .*$/, '') : job.name}`;
         if (!porJob.has(clave)) porJob.set(clave, []);
-        porJob.get(clave).push({ run, job, fecha: new Date(run.created_at), sha: run.head_sha, estado: clasificarJob(job) });
+        const pantalla = wf === 'playwright-resoluciones.yml' ? (job.name.split(' · ')[1] || null) : null;
+        porJob.get(clave).push({ run, job, pantalla, fecha: new Date(run.created_at), sha: run.head_sha, estado: clasificarJob(job) });
       }
     }
   }
@@ -418,13 +421,26 @@ async function recolectar(lista, rango) {
   });
 
   // Si una corrida tiene varios jobs de la misma tienda (uno por resolución), cuentan como una
-  // sola ronda: la peor de las resoluciones, con las fallas de todas.
+  // sola ronda: la peor de las resoluciones, con las fallas de todas. Se guarda qué pantallas
+  // corrieron y cuáles fallaron: cada ronda prueba un lote distinto, y una falla solo se da por
+  // resuelta cuando vuelven a pasar las pantallas que fallaron (no las de otro lote).
   const PESO = { falla: 4, recuperada: 3, ok: 2, infra: 1, omitida: 0 };
   for (const [clave, serie] of porJob) {
     const porRun = new Map();
     for (const e of serie) {
       const previo = porRun.get(e.run.id);
-      if (!previo) { porRun.set(e.run.id, { ...e }); continue; }
+      const marcar = (x) => {
+        if (!e.pantalla) return;
+        x.pantallas.add(e.pantalla);
+        if (e.estado === 'falla') x.pantallasFalla.add(e.pantalla);
+      };
+      if (!previo) {
+        const x = { ...e, pantallas: new Set(), pantallasFalla: new Set() };
+        marcar(x);
+        porRun.set(e.run.id, x);
+        continue;
+      }
+      marcar(previo);
       if (PESO[e.estado] > PESO[previo.estado]) Object.assign(previo, { estado: e.estado, job: e.job });
       if (e.tests) previo.tests = [...(previo.tests || []), ...e.tests];
     }
@@ -437,6 +453,14 @@ async function recolectar(lista, rango) {
     if (!compararCache.has(k)) compararCache.set(k, gh(`/repos/${REPO}/compare/${k}`).then((c) => c?.commits || []).catch(() => []));
     return compararCache.get(k);
   };
+  // Último commit de main a una fecha dada ('main' si la fecha es futura).
+  const shaCache = new Map();
+  const mainA = (fecha) => {
+    if (fecha > new Date()) return 'main';
+    const k = fecha.toISOString().replace(/\.\d+Z$/, 'Z');
+    if (!shaCache.has(k)) shaCache.set(k, gh(`/repos/${REPO}/commits?sha=main&until=${encodeURIComponent(k)}&per_page=1`).then((c) => c?.[0]?.sha || 'main').catch(() => 'main'));
+    return shaCache.get(k);
+  };
 
   for (const p of lista) {
     p.incidentes = [];
@@ -445,20 +469,36 @@ async function recolectar(lista, rango) {
       const serie = (porJob.get(`${su.workflow}::${su.job}`) || []).sort((a, b) => a.fecha - b.fecha);
       const st = { rondas: 0, ok: 0, recuperadas: 0, fallas: 0, infra: 0 };
       let actual = null;
+      // ¿Esta ronda volvió a probar alguna de las pantallas que fallaron?
+      const cubre = (e) => !actual.pantallas.size || !e.pantallas?.size || [...actual.pantallas].some((x) => e.pantallas.has(x));
       for (const e of serie) {
         if (e.estado === 'omitida') continue;
+        // Después de la semana: solo sirve para cerrar lo que quedó abierto el domingo.
+        if (e.fecha > rango.hasta) {
+          if (!actual) break;
+          if (e.estado === 'infra') continue;
+          if (e.estado === 'falla') { actual.ultimaFalla = e; continue; }
+          if (!cubre(e)) continue;
+          actual.fin = e.fecha;
+          actual.finSha = e.sha;
+          actual.cerradoDespues = true;
+          p.incidentes.push(actual);
+          actual = null;
+          break;
+        }
         if (e.estado === 'infra') { st.infra++; continue; }
         st.rondas++;
         p.stats.pruebas += su.cantidad || 0;
         if (e.estado === 'falla') {
           st.fallas++;
-          if (!actual) actual = { suite: su.clave, inicio: e.fecha, corridas: [], tests: new Map() };
+          if (!actual) actual = { suite: su.clave, inicio: e.fecha, corridas: [], tests: new Map(), pantallas: new Set() };
+          (e.pantallasFalla || []).forEach((x) => actual.pantallas.add(x));
           actual.corridas.push(e);
           actual.ultimaFalla = e;
           (e.tests || []).forEach((t) => actual.tests.set(t.nombre, t.motivo));
         } else {
           st[e.estado === 'ok' ? 'ok' : 'recuperadas']++;
-          if (actual) {
+          if (actual && cubre(e)) {
             actual.fin = e.fecha;
             actual.finSha = e.sha;
             p.incidentes.push(actual);
@@ -500,14 +540,28 @@ async function recolectar(lista, rango) {
       // siguen abiertas.
       // (Un 404 de un producto puntual no cuenta: suele ser un producto dado de baja.)
       inc.caida = [...inc.tests.values()].some((m) => /La p[aá]gina no carg[oó]|no respondi[oó] a tiempo|Error 500|net::ERR|ERR_[A-Z]/i.test(m));
-      if (inc.causa === 'sitio' && inc.fin && inc.finSha && inc.finSha !== inc.ultimaFalla.sha) {
-        const commits = await commitsEntre(inc.ultimaFalla.sha, inc.finSha);
+      // Si desde la primera falla hasta 24 h después de normalizarse (o, si sigue abierta, hasta hoy)
+      // hubo un commit en main que nombra al proyecto, fue un ajuste de nuestras pruebas. Las 24 h
+      // cubren las pruebas que pasan de casualidad una vez justo antes del arreglo.
+      const desdeSha = inc.corridas[0]?.sha || inc.ultimaFalla.sha;
+      const hastaSha = inc.fin ? await mainA(new Date(inc.fin.getTime() + 24 * 3600e3)) : 'main';
+      if (inc.causa === 'sitio' && desdeSha && hastaSha !== desdeSha) {
+        const commits = await commitsEntre(desdeSha, hastaSha);
         const claves = [normalizar(p.nombre), normalizar(p.id)];
         const ajuste = commits.find((c) => claves.some((k) => k && normalizar(c.commit.message).includes(k)));
         if (ajuste) {
           inc.causa = 'ajuste';
           inc.commit = ajuste.commit.message.split('\n')[0];
         }
+      }
+      // Confirmado a mano como falla real de la tienda (tests/config/reporte.js, incidentesConfirmados).
+      const confirmado = (cfg.incidentesConfirmados || []).find((m) => m.proyecto === p.id && diaISO(inc.inicio) >= m.desde && (!m.hasta || diaISO(inc.inicio) <= m.hasta));
+      // Una confirmación manual de QA pesa más que un ajuste nuestro en la misma tienda.
+      if ((inc.causa === 'sitio' || inc.causa === 'ajuste') && confirmado) {
+        inc.causa = 'sitio';
+        inc.confirmado = true;
+        inc.textoConfirmado = confirmado.texto || null;
+        inc.textoConfirmadoEn = confirmado.textoEn || null;
       }
     }
     p.incidentes.sort((a, b) => a.inicio - b.inicio);
@@ -518,53 +572,131 @@ async function recolectar(lista, rango) {
 // ---------------------------------------------------------------------------------------------
 // Textos
 
-// Solo las fallas reales de la tienda se muestran al cliente. Los ajustes de nuestras pruebas, los
-// bloqueos anti-robots a los servidores de prueba y la falta de una clave nuestra son cosas
-// internas: no cambian el estado ni aparecen en el PDF ni en el mail.
-const delCliente = (p) => p.incidentes.filter((i) => i.causa === 'sitio');
+// Qué ve el cliente (PDF, resumen de Slack y resumen del mail): solo fallas reales de su tienda,
+// dichas en concreto (qué falló, cuándo y en qué pantallas). Cuenta como real:
+// - una falla que se normalizó sin ningún ajuste de nuestras pruebas (la tienda falló un rato y
+//   volvió), si se sabe qué sección fue;
+// - una falla abierta en la que la página directamente no carga (caída, error del servidor);
+// - una falla abierta que QA confirmó a mano como de la tienda (incidentesConfirmados en
+//   tests/config/reporte.js).
+// Lo que sigue fallando sin confirmar puede ser de la tienda o de nuestras pruebas: al cliente no
+// se le dice nada (ni «no pudimos validar» ni «puede ser un cambio») y queda como nota interna
+// concreta para QA y los PM. Los ajustes de nuestras pruebas, los bloqueos anti-robots y la falta
+// de una clave nuestra no aparecen en ningún lado. (Pedido del usuario, 08-dic-2026.)
+const sinSeccion = (i) => i.areas.length === 1 && i.areas[0] === 'otro';
+const esReal = (i) => i.causa === 'sitio' && !sinSeccion(i) && (!!i.fin || i.caida || i.confirmado);
+const delCliente = (p) => p.incidentes.filter(esReal);
+const pendientesQA = (p) => p.incidentes.filter((i) => i.causa === 'sitio' && !i.fin && !esReal(i));
+
+const FALLO_AREA = {
+  inicio: 'la página de inicio o el menú principal', buscador: 'el buscador', catalogo: 'la página de categoría o sus filtros',
+  compra: 'el recorrido de compra (agregar al carrito, carrito o checkout)', cuenta: 'el acceso a la cuenta de cliente o a las páginas legales',
+  celular: 'la vista en celular o tablet', tecnico: 'la carga de algunos archivos, enlaces o imágenes', admin: 'el panel de administración',
+  contacto: 'el formulario de contacto', otro: 'una sección del sitio',
+};
+const FALLO_AREA_EN = {
+  inicio: 'the home page or main menu', buscador: 'the search', catalogo: 'the category page or its filters',
+  compra: 'the purchase journey (add to cart, cart or checkout)', cuenta: 'access to the customer account or the legal pages',
+  celular: 'the phone or tablet view', tecnico: 'loading of some files, links or images', admin: 'the admin panel',
+  contacto: 'the contact form', otro: 'a section of the site',
+};
+const listaY = (xs) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')}${L(' y ', ' and ')}${xs[xs.length - 1]}`);
+const mayuscula = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+const queFallo = (i) => listaY(i.areas.map((a) => L(FALLO_AREA, FALLO_AREA_EN)[a]));
+const hora = (d) => {
+  if (IDIOMA === 'en') return d.toLocaleTimeString('en-US', { timeZone: TZ, hour: 'numeric', minute: '2-digit' });
+  const x = partes(d);
+  return `${x.hour}:${x.minute}`;
+};
+
+// Cuándo: "el 4/12, entre las 10:05 y las 13:20 h" / "desde el 4/12 a las 10:05 h".
+function cuandoFallo(i) {
+  if (!i.fin) return L(`desde el ${diaMes(i.inicio)} a las ${hora(i.inicio)} h`, `since ${diaMes(i.inicio)} at ${hora(i.inicio)}`);
+  if (diaISO(i.inicio) === diaISO(i.fin)) {
+    return L(`el ${diaMes(i.inicio)}, entre las ${hora(i.inicio)} y las ${hora(i.fin)} h`, `on ${diaMes(i.inicio)}, between ${hora(i.inicio)} and ${hora(i.fin)}`);
+  }
+  return L(`del ${diaMes(i.inicio)} (${hora(i.inicio)} h) al ${diaMes(i.fin)} (${hora(i.fin)} h)`, `from ${diaMes(i.inicio)} (${hora(i.inicio)}) to ${diaMes(i.fin)} (${hora(i.fin)})`);
+}
+
+// Dónde: agrupa las pantallas en computadora / celular / tablet.
+const GRUPO_PANTALLA = Object.fromEntries(resoluciones.map((r) => [r.nombre, r.grupo]));
+function dondeFallo(i) {
+  if (!i.dispositivos.length) return '';
+  const grupo = (d) => GRUPO_PANTALLA[d] || (/iPad|tablet/i.test(d) ? 'tablet' : /iPhone|Galaxy|Pixel|Mobile/i.test(d) ? 'celular' : 'escritorio');
+  const grupos = new Set(i.dispositivos.map(grupo));
+  const nombres = { escritorio: L('computadora', 'desktop'), celular: L('celular', 'mobile'), tablet: 'tablet' };
+  return listaY(['escritorio', 'celular', 'tablet'].filter((g) => grupos.has(g)).map((g) => nombres[g]));
+}
+
+// La frase concreta de una falla real, para el resumen.
+function fraseFalla(i) {
+  const que = queFallo(i);
+  const varias = i.areas.length > 1;
+  const donde = dondeFallo(i) ? L(` (en ${dondeFallo(i)})`, ` (on ${dondeFallo(i)})`) : '';
+  if (i.fin) {
+    return L(
+      `${varias ? 'Fallaron' : 'Falló'} ${que} ${cuandoFallo(i)}${donde}. Ya funciona con normalidad.`,
+      `${mayuscula(que)} failed ${cuandoFallo(i)}${donde}. It is working normally again.`
+    );
+  }
+  const confirmado = L(i.textoConfirmado, i.textoConfirmadoEn || i.textoConfirmado);
+  const detalle = i.caida ? L(': la página no carga', ': the page does not load') : confirmado ? `: ${confirmado}` : '';
+  return L(
+    `${mayuscula(cuandoFallo(i))} falla${varias ? 'n' : ''} ${que}${donde}${detalle}. Ya está reportado y lo estamos siguiendo.`,
+    `${mayuscula(cuandoFallo(i))}, ${que} ${varias ? 'are' : 'is'} failing${donde}${detalle}. It has been reported and we are following it up.`
+  );
+}
+
+// Nota interna (siempre en español, para QA y los PM): qué prueba da error, desde cuándo y qué vio
+// el robot. Es lo que sigue fallando sin confirmar y no va al cliente.
+function notaInterna(i) {
+  const previo = IDIOMA;
+  IDIOMA = 'es';
+  const pruebas = [...new Set([...i.tests.keys()].map((n) => n.replace(/\s*\[[^\]]+\]\s*$/, '')))];
+  const motivo = ([...i.tests.values()][0] || '').replace(/\s+/g, ' ').trim();
+  const corto = motivo.length > 140 ? `${motivo.slice(0, 137)}…` : motivo;
+  const donde = dondeFallo(i) ? ` (en ${dondeFallo(i)})` : '';
+  const nombres = pruebas.length
+    ? listaY(pruebas.slice(0, 2).map((t) => `«${t}»`)) + (pruebas.length > 2 ? ` y ${pruebas.length - 2} más` : '')
+    : 'Una prueba';
+  const texto = `${nombres} da${pruebas.length > 1 ? 'n' : ''} error ${cuandoFallo(i)}${donde}${corto ? `: «${corto}»` : ''}. QA lo está revisando; no va en el informe al cliente hasta confirmar si es de la tienda.`;
+  IDIOMA = previo;
+  return texto;
+}
 
 function estadoProyecto(p) {
   const abiertos = delCliente(p).filter((i) => !i.fin);
   const resueltos = delCliente(p).filter((i) => i.fin);
-  const areas = (lista) => [...new Set(lista.flatMap((i) => i.areas.map((a) => nombreArea(a))))].join(', ');
+  const areas = (lista) => listaY([...new Set(lista.flatMap((i) => i.areas.map((a) => nombreArea(a))))]);
   if (!p.stats.rondas) {
     return { clase: 'gris', etiqueta: L('Recién sumado', 'Just added'), resumen: L(
       'Este sitio se sumó al monitoreo esta semana. Desde la próxima, el informe incluye la semana completa de pruebas.',
       'This site joined the monitoring this week. From next week on, the report covers the full week of testing.') };
   }
-  if (abiertos.some((i) => i.caida)) {
-    return { clase: 'rojo', etiqueta: L('Requiere atención', 'Needs attention'), resumen: L(
-      `Hay un problema abierto en ${areas(abiertos.filter((i) => i.caida))}: la página no estaba cargando al cierre del informe. Lo estamos siguiendo.`,
-      `There is an open issue in ${areas(abiertos.filter((i) => i.caida))}: the page was not loading when this report was closed. We are following it up.`) };
-  }
   if (abiertos.length) {
-    return {
-      clase: 'amarillo',
-      etiqueta: L('En revisión', 'Under review'),
-      revisar: true,
-      resumen: L(
-        `Desde el ${diaMes(abiertos[0].inicio)} una de las pruebas de ${areas(abiertos)} empezó a fallar. Puede ser un cambio en el diseño del sitio o una falla real: lo estamos revisando.`,
-        `Since ${diaMes(abiertos[0].inicio)} one of the ${areas(abiertos)} tests has been failing. It may be a change in the site design or a real issue: we are looking into it.`),
-    };
+    return { clase: 'rojo', etiqueta: L('Requiere atención', 'Needs attention'), resumen: fraseFalla(abiertos[0]) };
   }
   if (resueltos.length) {
     return {
       clase: 'amarillo',
       etiqueta: L('Con observaciones', 'With observations'),
       resumen: L(
-        `La semana tuvo ${plural(resueltos.length, 'interrupción', 'interrupciones')} en ${areas(resueltos)}, ya ${resueltos.length === 1 ? 'solucionada' : 'solucionadas'}. Fuera de eso, todo funcionó con normalidad.`,
-        `The week had ${plural(resueltos.length, 'interruption', 'interruptions')} in ${areas(resueltos)}, already resolved. Apart from that, everything worked normally.`),
+        `La semana tuvo ${plural(resueltos.length, 'falla', 'fallas')} en ${areas(resueltos)}, ya ${resueltos.length === 1 ? 'solucionada' : 'solucionadas'}. Fuera de eso, todo funcionó con normalidad.`,
+        `The week had ${plural(resueltos.length, 'failure', 'failures')} in ${areas(resueltos)}, already resolved. Apart from that, everything worked normally.`
+      ),
     };
   }
   return { clase: 'verde', etiqueta: L('Funcionando bien', 'Working well'), resumen: L(
-    'Semana sin novedades: todo funcionó con normalidad en todas las pruebas.',
-    'An uneventful week: everything worked normally in every test.') };
+    'Semana sin novedades: no encontramos fallas.',
+    'An uneventful week: we found no failures.') };
 }
 
+// Texto de la tarjeta de cada falla en el PDF.
 function textoIncidente(inc) {
   const base = inc.areas.map((a) => textoArea(a)).join(' ');
-  const dispositivos = inc.dispositivos.map((d) => d.replace(/^Escritorio /, L('Escritorio ', 'Desktop ')));
-  return dispositivos.length ? `${base} ${L('Se vio en', 'Seen on')}: ${dispositivos.join(', ')}.` : base;
+  const donde = dondeFallo(inc) ? ` ${L('Se vio en', 'Seen on')}: ${dondeFallo(inc)}.` : '';
+  const extra = !inc.fin && inc.confirmado ? L(inc.textoConfirmado, inc.textoConfirmadoEn || inc.textoConfirmado) : '';
+  return `${base}${donde}${extra ? ` ${extra}` : ''}`;
 }
 
 function pantallasProbadas(p) {
@@ -717,8 +849,8 @@ function htmlProyecto(p, rango) {
     else if (!p.stats.rondas) res = `<span style="color:#4b5363">${L('Desde la próxima semana', 'From next week')}</span>`;
     else {
       const incs = porArea(clave);
-      if (incs.some((i) => !i.fin)) res = incs.some((i) => !i.fin && i.caida) ? `<span class="bad">${L('Con problemas', 'With issues')}</span>` : `<span class="warn">${L('En revisión', 'Under review')}</span>`;
-      else if (incs.length) res = `<span class="warn">${L(`${plural(incs.length, 'interrupción', 'interrupciones')}, ${incs.length === 1 ? 'solucionada' : 'solucionadas'}`, `${plural(incs.length, 'interruption', 'interruptions')}, resolved`)}</span>`;
+      if (incs.some((i) => !i.fin)) res = `<span class="bad">${L('Con fallas', 'Failing')}</span>`;
+      else if (incs.length) res = `<span class="warn">${L(`${plural(incs.length, 'falla', 'fallas')}, ${incs.length === 1 ? 'solucionada' : 'solucionadas'}`, `${plural(incs.length, 'failure', 'failures')}, resolved`)}</span>`;
     }
     return `<tr><td class="area">${esc(titulo)}</td><td>${esc(texto)}</td><td class="res">${res}</td></tr>`;
   }).join('');
@@ -727,10 +859,10 @@ function htmlProyecto(p, rango) {
     ? delCliente(p).map((i) => `
       <div class="incidente">
         <div><b>${esc(i.areas.map((a) => nombreArea(a)[0].toUpperCase() + nombreArea(a).slice(1)).join(yy()))}</b></div>
-        <div class="cuando">${L('Detectado', 'Detected')}: ${esc(fechaHora(i.inicio))} · ${i.fin ? `${L('Solucionado', 'Resolved')}: ${esc(fechaHora(i.fin))}` : `<span class="${i.caida ? 'bad' : 'warn'}">${i.caida ? L('Sigue abierto al cierre del informe', 'Still open when this report was closed') : L('En revisión', 'Under review')}</span>`}</div>
-        <div style="margin-top:4px">${esc(textoIncidente(i))}${!i.fin && !i.caida ? L(' Puede deberse a un cambio en el diseño del sitio: lo estamos revisando para confirmar si afecta a los compradores.', ' It may be due to a change in the site design: we are reviewing it to confirm whether it affects shoppers.') : ''}</div>
+        <div class="cuando">${L('Detectado', 'Detected')}: ${esc(fechaHora(i.inicio))} · ${i.fin ? `${L('Solucionado', 'Resolved')}: ${esc(fechaHora(i.fin))}` : `<span class="bad">${L('Sigue fallando al cierre del informe', 'Still failing when this report was closed')}</span>`}</div>
+        <div style="margin-top:4px">${esc(textoIncidente(i))}</div>
       </div>`).join('')
-    : `<p>${L('No hubo incidentes en la semana.', 'There were no incidents this week.')}</p>`;
+    : `<p>${L('No hubo fallas en la semana.', 'There were no failures this week.')}</p>`;
 
   const pantallas = pantallasProbadas(p);
   const pctOk = p.stats.rondas ? Math.round((1 - delCliente(p).reduce((n, i) => n + i.corridas.length, 0) / p.stats.rondas) * 1000) / 10 : null;
@@ -773,8 +905,8 @@ function htmlProyecto(p, rango) {
   </body></html>`;
 }
 
-// Resumen corto de cada proyecto (arriba del PDF y en el mail): lo que pasó en la tienda, en
-// positivo y sin nada de cómo funcionan las pruebas por dentro.
+// Resumen corto de cada proyecto (arriba del PDF, en Slack y en el mail): qué pasó en la tienda,
+// solo fallas reales y dichas en concreto (fraseFalla), más todas las mediciones de la semana.
 function resumenEjecutivo(p) {
   const est = estadoProyecto(p);
   const frases = [];
@@ -782,45 +914,65 @@ function resumenEjecutivo(p) {
   if (!p.stats.rondas) {
     frases.push(est.resumen);
   } else {
-    const abiertos = delCliente(p).filter((i) => !i.fin);
-    const resueltos = delCliente(p).filter((i) => i.fin);
+    const reales = delCliente(p);
     const pruebas = p.stats.pruebas.toLocaleString(LOCALE());
     frases.push(
-      abiertos.length || resueltos.length
+      reales.length
         ? L(`Esta semana hicimos ${pruebas} pruebas automáticas sobre ${sitio}.`, `This week we ran ${pruebas} automated tests on ${sitio}.`)
-        : L(`Pasaron sin fallas las ${pruebas} pruebas automáticas de la semana.`, `All ${pruebas} automated tests of the week passed with no failures.`)
+        : L(`Esta semana hicimos ${pruebas} pruebas automáticas sobre ${sitio} y no encontramos fallas.`, `This week we ran ${pruebas} automated tests on ${sitio} and found no failures.`)
     );
     const pantallas = pantallasProbadas(p).length;
     if (pantallas > 3) frases.push(L(`Se probó en computadoras, celulares y tablets (${pantallas} tamaños de pantalla).`, `It was tested on computers, phones and tablets (${pantallas} screen sizes).`));
     else if (pantallas > 1) frases.push(L('Se probó en computadora, celular y tablet.', 'It was tested on a computer, a phone and a tablet.'));
-    for (const i of resueltos) {
-      const que = i.areas.map((a) => nombreArea(a)).join(yy());
-      frases.push(L(`Observación: el ${diaMes(i.inicio)} hubo una interrupción en ${que}, ya solucionada.`, `Note: on ${diaMes(i.inicio)} there was an interruption in ${que}, already resolved.`));
-    }
-    for (const i of abiertos) {
-      const que = i.areas.map((a) => nombreArea(a)).join(yy());
-      frases.push(i.caida
-        ? L(`Atención: desde el ${diaMes(i.inicio)} hay un problema abierto en ${que} (la página no carga).`, `Attention: since ${diaMes(i.inicio)} there is an open issue in ${que} (the page does not load).`)
-        : L(`En revisión: desde el ${diaMes(i.inicio)} falla la prueba de ${que}; puede ser un cambio en el diseño del sitio o una falla real.`, `Under review: since ${diaMes(i.inicio)} the ${que} test has been failing; it may be a change in the site design or a real issue.`));
-    }
+    for (const i of reales.filter((x) => !x.fin)) frases.push(fraseFalla(i));
+    for (const i of reales.filter((x) => x.fin)) frases.push(fraseFalla(i));
   }
+  frases.push(...medicionesTexto(p));
+  return { est, texto: frases.join(' ') };
+}
+
+// Todas las mediciones de la semana en texto corto: Lighthouse completo (celular / computadora),
+// tiempo hasta ver el contenido, controles de seguridad, certificado y respuesta del servidor.
+function medicionesTexto(p) {
+  const frases = [];
   const lh = p.lighthouse;
-  if (lh?.escritorio?.rendimiento != null || lh?.celular?.rendimiento != null) {
-    const partes = [];
-    if (lh.escritorio?.rendimiento != null) partes.push(L(`${lh.escritorio.rendimiento} en escritorio`, `${lh.escritorio.rendimiento} on desktop`));
-    if (lh.celular?.rendimiento != null) partes.push(L(`${lh.celular.rendimiento} en celular`, `${lh.celular.rendimiento} on mobile`));
-    frases.push(`${L('Velocidad según Google', 'Speed according to Google')}: ${partes.join(yy())}${lh.celular?.seo != null ? `; SEO ${lh.celular.seo}/100` : ''}.`);
+  const c = lh?.celular || {};
+  const e = lh?.escritorio || {};
+  const par = (k) => {
+    const v = [c[k], e[k]].map((n) => (typeof n === 'number' ? n : '—'));
+    return v.join(' / ');
+  };
+  if (lh && (c.rendimiento != null || e.rendimiento != null)) {
+    const lcp = c.lcpMs != null || e.lcpMs != null
+      ? L(`; el contenido principal aparece en ${segundos(c.lcpMs)} / ${segundos(e.lcpMs)}`, `; the main content shows up in ${segundos(c.lcpMs)} / ${segundos(e.lcpMs)}`)
+      : '';
+    frases.push(L(
+      `Google Lighthouse (celular / computadora, de 0 a 100): rendimiento ${par('rendimiento')}, accesibilidad ${par('accesibilidad')}, buenas prácticas ${par('buenasPracticas')} y SEO ${par('seo')}${lcp}.`,
+      `Google Lighthouse (mobile / desktop, 0 to 100): performance ${par('rendimiento')}, accessibility ${par('accesibilidad')}, best practices ${par('buenasPracticas')} and SEO ${par('seo')}${lcp}.`
+    ));
   }
   const s = p.seguridad;
   if (s?.certificado) {
     const cab = s.cabeceras || {};
     const controles = [s.certificado.valido, s.httpsForzado, cab.hsts && cab.noSniff && cab.antiEmbebido, !(s.archivosExpuestos || []).length, !s.contenidoMixto];
     const ok = controles.filter(Boolean).length;
+    const vence = s.certificado.vence
+      ? new Date(s.certificado.vence).toLocaleDateString(LOCALE(), IDIOMA === 'en' ? { timeZone: TZ, month: 'short', day: 'numeric', year: 'numeric' } : { timeZone: TZ })
+      : '';
+    const cert = s.certificado.valido
+      ? (vence ? L(`, certificado vigente hasta el ${vence}`, `, certificate valid until ${vence}`) : L(', certificado vigente', ', valid certificate'))
+      : L(', certificado vencido o inválido', ', certificate expired or invalid');
     frases.push(L(
-      `Seguridad: ${ok} de ${controles.length} controles correctos${s.certificado.valido ? ' y certificado vigente' : ''}.`,
-      `Security: ${ok} of ${controles.length} checks passed${s.certificado.valido ? ' and a valid certificate' : ''}.`));
+      `Seguridad: ${ok} de ${controles.length} controles correctos${cert}.`,
+      `Security: ${ok} of ${controles.length} checks passed${cert}.`));
+    const est = s.estabilidadSemana || {};
+    if (est.visitas) {
+      frases.push(L(
+        `Servidor: respondió en ${segundos(est.promedioMs)} promedio en ${est.visitas} visitas de control${est.errores ? `, con ${plural(est.errores, 'respuesta', 'respuestas')} con error` : ', sin errores'}.`,
+        `Server: responded in ${segundos(est.promedioMs)} on average over ${est.visitas} check visits${est.errores ? `, with ${est.errores} error ${est.errores === 1 ? 'response' : 'responses'}` : ', with no errors'}.`));
+    }
   }
-  return { est, texto: frases.join(' ') };
+  return frases;
 }
 
 const ESTADO_INLINE = {
@@ -836,18 +988,18 @@ function htmlInterno(lista, rango, pdfs, logo) {
     .map((p) => ({ p, ...resumenEjecutivo(p) }))
     .sort((a, b) => orden[a.est.clase] - orden[b.est.clase]);
   const conNovedades = filas.filter((f) => f.est.clase === 'rojo' || f.est.clase === 'amarillo');
-  const aRevisar = filas.filter((f) => f.est.clase === 'rojo' || f.est.revisar);
   const intro = conNovedades.length
     ? `${plural(filas.length - conNovedades.length, 'proyecto funcionó', 'proyectos funcionaron')} bien toda la semana y ${conNovedades.length === 1 ? 'uno tiene observaciones' : `${conNovedades.length} tienen observaciones`}: ${conNovedades.map((f) => f.p.nombre).join(', ')}.`
     : 'Todos los proyectos funcionaron bien toda la semana.';
-  const avisoRevisar = aRevisar.length
-    ? `<p style="margin:0 0 12px;padding:10px 12px;background:#fdf1d8;border-radius:8px;color:#5c3d00"><b>Revisar antes de reenviar:</b> ${esc(aRevisar.map((f) => f.p.nombre).join(', '))}. Tiene${aRevisar.length === 1 ? '' : 'n'} una prueba fallando al cierre del informe que puede ser un cambio de diseño del sitio o una falla real.</p>`
+  const notas = filas.flatMap(({ p }) => pendientesQA(p).map((i) => ({ p, texto: notaInterna(i) })));
+  const notasQA = notas.length
+    ? `<p style="margin:0 0 6px;font-size:13px;color:${C.grisTexto}"><b>Notas internas de QA</b> (no van en los informes a clientes):</p><ul style="margin:0 0 12px;padding-left:18px;font-size:13px;color:${C.grisTexto}">${notas.map((n) => `<li><b>${esc(n.p.nombre)}:</b> ${esc(n.texto)}</li>`).join('')}</ul>`
     : '';
 
   const bloques = filas.map(({ p, est, texto }) => `
     <tr>
       <td style="padding:12px 12px 12px 0;border-bottom:1px solid #eceef0;vertical-align:top;width:30%">
-        <b style="color:${C.negro}">${esc(p.nombre)}</b><br><span style="display:inline-block;margin-top:5px;padding:2px 9px;border-radius:10px;font-size:11px;font-weight:600;${ESTADO_INLINE[est.clase]}">${esc(est.etiqueta)}</span>${est.clase === 'rojo' || est.revisar ? '<br><span style="font-size:11px;color:#8a5a00">Revisar antes de reenviar</span>' : ''}
+        <b style="color:${C.negro}">${esc(p.nombre)}</b><br><span style="display:inline-block;margin-top:5px;padding:2px 9px;border-radius:10px;font-size:11px;font-weight:600;${ESTADO_INLINE[est.clase]}">${esc(est.etiqueta)}</span>
       </td>
       <td style="padding:12px 0;border-bottom:1px solid #eceef0;vertical-align:top;color:${C.tinta}">${esc(texto)}</td>
     </tr>`).join('');
@@ -869,7 +1021,7 @@ function htmlInterno(lista, rango, pdfs, logo) {
     <tr><td style="padding:10px 28px 0">
       <p style="margin:0 0 12px">Hola,</p>
       <p style="margin:0 0 12px">Este es el resumen de QA de todos los proyectos retainer de la semana del ${esc(diaMes(rango.desde))} al ${esc(diaMes(rango.hasta))}. ${esc(intro)}</p>
-      ${avisoRevisar}
+      ${notasQA}
       <p style="margin:0 0 12px">Abajo va lo principal de cada proyecto. El informe completo de cada uno va adjunto en PDF (${pdfs.length} en total). A cada cliente se le reenvía solo su PDF: este mail tiene el resumen de todos los proyectos.</p>
     </td></tr>
     <tr><td style="padding:4px 28px 8px">
@@ -950,9 +1102,9 @@ async function subirPdfSlack(canal, archivo, titulo, comentario) {
   await slack('files.completeUploadExternal', { files: JSON.stringify([{ id, title: titulo }]), channel_id: canal, initial_comment: comentario });
 }
 
-// Un mensaje de introducción para los PM (en español) y después uno por proyecto con su resumen
-// y su PDF en el idioma del cliente, listos para reenviar. Si un proyecto está «En revisión» o
-// «Requiere atención», el mensaje arranca con un aviso en español para el PM.
+// Un mensaje de introducción para los PM (en español, con las notas internas de QA) y después uno
+// por proyecto con su resumen y su PDF en el idioma del cliente, listos para reenviar. Los mensajes
+// por proyecto no llevan avisos internos: son exactamente lo que ve el cliente.
 async function informeSlack(lista, rango) {
   const canal = process.env.SLACK_CANAL;
   if (!SIN_ENVIAR && (!process.env.SLACK_BOT_TOKEN || !canal)) throw new Error('Para mandar a Slack faltan SLACK_BOT_TOKEN o SLACK_CANAL.');
@@ -972,15 +1124,12 @@ async function informeSlack(lista, rango) {
       const pdf = await generarPdf(page, p, rango, `${L('Informe QA', 'QA Report')} ${nombreArchivo(p)} ${fecha}`);
       const { est, texto } = resumenEjecutivo(p);
       const semana = L(`Semana del ${diaMes(rango.desde)} al ${diaMes(rango.hasta)}`, `Week of ${diaMes(rango.desde)} to ${diaMes(rango.hasta)}`);
-      const aviso = est.clase === 'rojo' || est.revisar
-        ? '⚠️ _Para el PM: revisar antes de reenviar. Hay una prueba fallando al cierre del informe que puede ser un cambio de diseño del sitio o una falla real._\n\n'
-        : '';
       envios.push({
         p,
         pdf,
         est,
         titulo: `${p.nombre} · ${L('Informe semanal de QA', 'Weekly QA report')} · ${semana}`,
-        mensaje: `${aviso}*${slackEsc(p.nombre)}* · ${COLOR[est.clase]} ${slackEsc(est.etiqueta)}\n${slackEsc(semana)}\n\n${slackEsc(texto)}`,
+        mensaje: `*${slackEsc(p.nombre)}* · ${COLOR[est.clase]} ${slackEsc(est.etiqueta)}\n${slackEsc(semana)}\n\n${slackEsc(texto)}`,
       });
       console.log(`  • ${p.nombre} [${IDIOMA}]: ${est.etiqueta}`);
     }
@@ -990,13 +1139,15 @@ async function informeSlack(lista, rango) {
   }
 
   const conObs = envios.filter((e) => e.est.clase === 'rojo' || e.est.clase === 'amarillo').map((e) => e.p.nombre);
-  const aRevisar = envios.filter((e) => e.est.clase === 'rojo' || e.est.revisar).map((e) => e.p.nombre);
+  const notas = envios.flatMap((e) => pendientesQA(e.p).map((i) => `• *${slackEsc(e.p.nombre)}:* ${slackEsc(notaInterna(i))}`));
   const intro = [
-    `*Informe semanal de QA · semana del ${diaMes(rango.desde)} al ${diaMes(rango.hasta)}*`,
+    `🚨 *ATENCIÓN PM'S: REVISAR* 🚨`,
+    `*Informe semanal de QA Angel & Claude · semana del ${diaMes(rango.desde)} al ${diaMes(rango.hasta)}*`,
+    '',
     `Abajo va un mensaje por proyecto con su resumen y su PDF, en el idioma del cliente, listos para reenviar (${envios.length} proyectos).`,
     conObs.length ? `Con observaciones: ${slackEsc(conObs.join(', '))}. El resto funcionó bien toda la semana.` : 'Todos los proyectos funcionaron bien toda la semana.',
-    aRevisar.length ? `⚠️ Revisar antes de reenviar: ${slackEsc(aRevisar.join(', '))}.` : '',
-  ].filter(Boolean).join('\n');
+    notas.length ? `\nℹ️ *Notas internas de QA* (no van al cliente):\n${notas.join('\n')}` : '',
+  ].join('\n').trim();
   fs.writeFileSync(path.join(SALIDA, 'slack-mensajes.md'), [intro, ...envios.map((e) => `---\n[${path.basename(e.pdf)}]\n${e.mensaje}`)].join('\n\n'));
   console.log(`Listo: ${envios.length} PDF y slack-mensajes.md en ${SALIDA}`);
   if (SIN_ENVIAR) return;
@@ -1050,6 +1201,11 @@ async function main() {
   for (const p of lista) {
     pdfs.push(await generarPdf(page, p, rango, `Informe QA ${nombreArchivo(p)} ${fechaArchivo}`));
     console.log(`  • ${p.nombre}: ${estadoProyecto(p).etiqueta} (${p.stats.rondas} rondas, ${p.incidentes.length} incidentes)`);
+    // Detalle para el log de Actions (no va a ningún informe): cómo quedó clasificada cada falla.
+    for (const i of p.incidentes) {
+      const tipo = esReal(i) ? 'al cliente' : i.causa === 'sitio' ? (i.fin ? 'sitio sin sección' : 'nota interna') : i.causa;
+      console.log(`      - ${diaISO(i.inicio)} ${i.areas.join('+')} → ${tipo}${i.fin ? '' : ' (abierta)'}: ${[...i.tests.keys()][0] || ''}`);
+    }
   }
   // Logo para el mail en PNG (Gmail y Outlook no muestran SVG), a 3x para pantallas retina.
   const altoLogoMail = 26;

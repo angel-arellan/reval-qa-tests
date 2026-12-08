@@ -14,6 +14,11 @@
 //   Una cuarta posición opcional fija el texto del resultado (ej. 'Revisión manual') para algo
 //   que no se verifica de forma automática.
 // - incidentesInternos: fallas marcadas a mano como de nuestras pruebas (no salen al cliente).
+// - incidentesConfirmados: fallas que siguen abiertas y QA confirmó a mano como de la tienda. Solo
+//   así una falla abierta que no es una caída (la página carga, pero algo no anda) sale en el
+//   informe al cliente; mientras no se confirme, queda como nota interna para QA y los PM.
+//   Formato: { proyecto: 'ID', desde: 'AAAA-MM-DD', hasta?: 'AAAA-MM-DD', texto: 'qué falla, en
+//   concreto y en lenguaje simple', textoEn: 'lo mismo en inglés' }.
 // - excluir: ids que no deben generar PDF.
 // - idiomas / notasEn / revisamosExtraEn / slackExcluir: informe a clientes por Slack (ver más
 //   abajo). El mail interno sigue todo en español.
@@ -41,6 +46,9 @@ module.exports = {
   revisamosExtraEn: {},
   // Proyectos que no se mandan por Slack (siguen en el mail interno).
   slackExcluir: ['REVAL_STG', 'LATECH_FACTORY'], // no son clientes externos (pedido del usuario, 08-dic-2026)
+  // Fallas abiertas confirmadas como de la tienda (ver arriba). Ej.:
+  // { proyecto: 'LUSSOCLOUD', desde: '2026-12-10', texto: 'el botón «Agregar al carrito» no responde', textoEn: 'the «Add to cart» button does not respond' }
+  incidentesConfirmados: [],
 
   extras: [
     {
