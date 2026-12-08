@@ -345,16 +345,20 @@ for (const site of sites) {
       await visitar(page, site.baseUrl);
       let rotas = await page.evaluate(() => [...document.querySelectorAll('img')].filter((img) => {
         const r = img.getBoundingClientRect();
-        const enPantalla = r.width > 20 && r.height > 20 && r.top < window.innerHeight && r.bottom > 0;
+        // También en horizontal: las slides de un carrusel que no se están mostrando quedan
+        // fuera de la pantalla, a los costados, y con carga diferida todavía no tienen src
+        // (Sofía Sarkany, banner «25% OFF» del 08-dic-2026: daba «(sin src) HTTP 404»).
+        const enPantalla = r.width > 20 && r.height > 20 && r.top < window.innerHeight && r.bottom > 0 &&
+          r.left < window.innerWidth && r.right > 0;
         const cs = getComputedStyle(img);
         return enPantalla && cs.visibility !== 'hidden' && Number(cs.opacity) > 0.05 && img.complete && img.naturalWidth === 0;
-      }).map((img) => img.currentSrc || img.src || '(sin src)'));
+      }).map((img) => img.currentSrc || img.src || img.getAttribute('data-src') || '(sin src)'));
       // Igual que en el test 08 funcional: se ignoran imágenes de terceros (feeds de
       // Instagram con URLs firmadas que vencen, widgets) y las propias se confirman por
       // HTTP, para no alertar por una descarga cortada en CI cuando el archivo existe.
       const hostTienda = new URL(site.baseUrl).hostname.replace(/^www\./, '');
       const confirmadas = [];
-      for (const src of rotas) {
+      for (const src of rotas.filter((s) => s !== '(sin src)')) {
         let url;
         try { url = new URL(src, site.baseUrl); } catch { continue; }
         if (!url.hostname.endsWith(hostTienda) && !/(^|\.)shopify(cdn)?\.com$/.test(url.hostname)) continue;

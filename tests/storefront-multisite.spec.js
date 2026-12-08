@@ -2,6 +2,7 @@ const { test, expect } = require('@playwright/test');
 const sites = require('./config/sites');
 const { pathPdpDisponible } = require('./helpers/pdp-disponible');
 const { verificarAccesoLogin } = require('./helpers/login-shopify');
+const { hayVerificacion, verificacionPersiste, verificarBusquedaEnVivo } = require('./helpers/verificacion-shopify');
 
 test.use({
   userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
@@ -277,6 +278,9 @@ async function validarSinErrores(page, contexto) {
   const pageTitle = await page.title();
 
   expect(pageTitle, `Bloqueo en ${contexto}`).not.toContain('Just a moment...');
+  // Verificación nueva de Shopify («Quick security check», dic-2026): se informa como bloqueo
+  // y no como «no se encontró el elemento», para que el informe semanal no la cuente como falla.
+  expect(await hayVerificacion(page), `Bloqueo en ${contexto}: Shopify pidió verificación anti-robots a los servidores de prueba`).toBe(false);
   expect(bodyText, `Error 500 en ${contexto}`).not.toContain('Error 500');
   expect(bodyText, `Error 404 en ${contexto}`).not.toContain('404 Not Found');
   // La página 404 de Shopify no siempre dice "404 Not Found" en el cuerpo (cada theme la
@@ -747,6 +751,13 @@ for (const site of sites) {
 
     test(`${site.id}-02: Buscador - Búsqueda en Vivo`, async ({ page }) => {
       await irA(page, `${BASE_URL}/search?q=${site.search.term}`);
+      // Desde el 08-dic-2026 Shopify a veces responde la página de búsqueda con «Quick security
+      // check» a los servidores de GitHub. Si no se resuelve sola, el buscador se verifica con la
+      // búsqueda en vivo de la tienda (mismo motor) y el test termina ahí.
+      if (await verificacionPersiste(page)) {
+        await verificarBusquedaEnVivo(page, test.info(), site.name, BASE_URL, site.search.term);
+        return;
+      }
       await aceptarCookies(page, site);
       await neutralizarPopups(page);
       await validarSinErrores(page, 'Resultados de Búsqueda');
