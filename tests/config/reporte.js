@@ -15,8 +15,33 @@
 //   que no se verifica de forma automática.
 // - incidentesInternos: fallas marcadas a mano como de nuestras pruebas (no salen al cliente).
 // - excluir: ids que no deben generar PDF.
+// - idiomas / notasEn / revisamosExtraEn / slackExcluir: informe a clientes por Slack (ver más
+//   abajo). El mail interno sigue todo en español.
 
 module.exports = {
+  // Informe a clientes por Slack (.github/workflows/informe-clientes-slack.yml): un mensaje por
+  // proyecto con su resumen y su PDF en el idioma del cliente. Los que no están acá van en
+  // español. Pedido de dic-2026.
+  idiomas: {
+    SWISSGEAR_COM: 'en',
+    SWISSGEAR_CA: 'en',
+    LUSSOCLOUD: 'en',
+    RBX_ACTIVE: 'en',
+    STARS_HONEY: 'en',
+    THREEBIRDNEST: 'en',
+    COMFRT_COM: 'en',
+    MACHINERY_MASTERS: 'en',
+  },
+  // Versión en inglés de las notas de los proyectos que van en inglés.
+  notasEn: {
+    LUSSOCLOUD:
+      'On the product page, after choosing a size or color, the add-to-cart button stops responding because of a theme error. It has already been reported to be fixed.',
+  },
+  // Filas extra de "Qué revisamos" en inglés (mismo formato que revisamosExtra).
+  revisamosExtraEn: {},
+  // Proyectos que no se mandan por Slack (siguen en el mail interno).
+  slackExcluir: ['REVAL_STG', 'LATECH_FACTORY'], // no son clientes externos (pedido del usuario, 08-dic-2026)
+
   extras: [
     {
       id: 'TWP',
