@@ -17,7 +17,7 @@ name: Informe semanal a clientes por Slack (lunes)
 # y los demás ven que ya salió. Un envío manual sin opciones cuenta como el de la semana.
 # Los PDF NO se suben como artifact: el repo es público y son informes de clientes.
 
-run-name: ${{ (inputs.canal || inputs.ultimos_dias) && 'Informe clientes Slack (prueba)' || 'Informe clientes Slack' }}
+run-name: ${{ (inputs.canal || inputs.ultimos_dias) && 'Informe clientes Slack (prueba)' || inputs.proyectos && 'Informe clientes Slack (corrección)' || 'Informe clientes Slack' }}
 
 on:
   schedule:
@@ -32,6 +32,9 @@ on:
         required: false
       ultimos_dias:
         description: 'Usar los últimos N días hasta ahora en vez de la semana anterior completa (ej. 7)'
+        required: false
+      proyectos:
+        description: 'Corrección: reenviar solo estos proyectos (ids de sites.js separados por coma, ej. COMFRT_COM)'
         required: false
 
 permissions:
@@ -98,4 +101,5 @@ jobs:
           REPORTE_FIRMA: ${{ vars.REPORTE_FIRMA }}
           REPORTE_FIRMA_EN: ${{ vars.REPORTE_FIRMA_EN }}
           ULTIMOS: ${{ inputs.ultimos_dias }}
-        run: node .github/scripts/reporte-semanal.js --salida informe-clientes --slack ${ULTIMOS:+--ultimos $ULTIMOS}
+          SOLO: ${{ inputs.proyectos }}
+        run: node .github/scripts/reporte-semanal.js --salida informe-clientes --slack ${ULTIMOS:+--ultimos $ULTIMOS} ${SOLO:+--solo "$SOLO"}
