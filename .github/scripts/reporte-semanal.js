@@ -83,6 +83,8 @@ const ENVIAR = args.includes('--enviar');
 const SIMULAR_RESOLUCIONES = args.includes('--simular-resoluciones');
 const SLACK = args.includes('--slack');
 const SIN_ENVIAR = args.includes('--sin-enviar');
+// Slack: reenviar solo estos proyectos (ids separados por coma), como corrección del informe ya mandado.
+const SOLO = (arg('--solo') || '').split(',').map((x) => x.trim()).filter(Boolean);
 
 const esc = (t) => String(t ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 const normalizar = (t) => (t || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]/g, '');
@@ -610,12 +612,19 @@ const hora = (d) => {
 };
 
 // Cuándo: "el 4/12, entre las 10:05 y las 13:20 h" / "desde el 4/12 a las 10:05 h".
+// Una falla resuelta se cuenta desde la primera hasta la última ronda que falló, no hasta la
+// ronda que pasó: GitHub saltea horarios y la siguiente ronda de las mismas pantallas puede llegar
+// días después, y eso no quiere decir que la tienda haya estado fallando todo ese tiempo.
+const ultimaFalla = (i) => i.ultimaFalla?.fecha || i.inicio;
+const unaRonda = (i) => ultimaFalla(i) - i.inicio < 60e3;
 function cuandoFallo(i) {
   if (!i.fin) return L(`desde el ${diaMes(i.inicio)} a las ${hora(i.inicio)} h`, `since ${diaMes(i.inicio)} at ${hora(i.inicio)}`);
-  if (diaISO(i.inicio) === diaISO(i.fin)) {
-    return L(`el ${diaMes(i.inicio)}, entre las ${hora(i.inicio)} y las ${hora(i.fin)} h`, `on ${diaMes(i.inicio)}, between ${hora(i.inicio)} and ${hora(i.fin)}`);
+  const u = ultimaFalla(i);
+  if (unaRonda(i)) return L(`el ${diaMes(i.inicio)} a las ${hora(i.inicio)} h`, `on ${diaMes(i.inicio)} at ${hora(i.inicio)}`);
+  if (diaISO(i.inicio) === diaISO(u)) {
+    return L(`el ${diaMes(i.inicio)}, entre las ${hora(i.inicio)} y las ${hora(u)} h`, `on ${diaMes(i.inicio)}, between ${hora(i.inicio)} and ${hora(u)}`);
   }
-  return L(`del ${diaMes(i.inicio)} (${hora(i.inicio)} h) al ${diaMes(i.fin)} (${hora(i.fin)} h)`, `from ${diaMes(i.inicio)} (${hora(i.inicio)}) to ${diaMes(i.fin)} (${hora(i.fin)})`);
+  return L(`del ${diaMes(i.inicio)} (${hora(i.inicio)} h) al ${diaMes(u)} (${hora(u)} h)`, `from ${diaMes(i.inicio)} (${hora(i.inicio)}) to ${diaMes(u)} (${hora(u)})`);
 }
 
 // Dónde: agrupa las pantallas en computadora / celular / tablet.
@@ -859,7 +868,7 @@ function htmlProyecto(p, rango) {
     ? delCliente(p).map((i) => `
       <div class="incidente">
         <div><b>${esc(i.areas.map((a) => nombreArea(a)[0].toUpperCase() + nombreArea(a).slice(1)).join(yy()))}</b></div>
-        <div class="cuando">${L('Detectado', 'Detected')}: ${esc(fechaHora(i.inicio))} · ${i.fin ? `${L('Solucionado', 'Resolved')}: ${esc(fechaHora(i.fin))}` : `<span class="bad">${L('Sigue fallando al cierre del informe', 'Still failing when this report was closed')}</span>`}</div>
+        <div class="cuando">${L('Detectado', 'Detected')}: ${esc(fechaHora(i.inicio))} · ${i.fin ? `${unaRonda(i) ? '' : `${L('Última falla', 'Last failure')}: ${esc(fechaHora(ultimaFalla(i)))} · `}<span class="ok">${L('Ya funciona con normalidad', 'Working normally again')}</span>` : `<span class="bad">${L('Sigue fallando al cierre del informe', 'Still failing when this report was closed')}</span>`}</div>
         <div style="margin-top:4px">${esc(textoIncidente(i))}</div>
       </div>`).join('')
     : `<p>${L('No hubo fallas en la semana.', 'There were no failures this week.')}</p>`;
@@ -1110,6 +1119,7 @@ async function informeSlack(lista, rango) {
   if (!SIN_ENVIAR && (!process.env.SLACK_BOT_TOKEN || !canal)) throw new Error('Para mandar a Slack faltan SLACK_BOT_TOKEN o SLACK_CANAL.');
   const elegidos = lista
     .filter((p) => !(cfg.slackExcluir || []).includes(p.id))
+    .filter((p) => !SOLO.length || SOLO.includes(p.id))
     .sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
 
   const { chromium } = require('@playwright/test');
@@ -1140,7 +1150,11 @@ async function informeSlack(lista, rango) {
 
   const conObs = envios.filter((e) => e.est.clase === 'rojo' || e.est.clase === 'amarillo').map((e) => e.p.nombre);
   const notas = envios.flatMap((e) => pendientesQA(e.p).map((i) => `• *${slackEsc(e.p.nombre)}:* ${slackEsc(notaInterna(i))}`));
-  const intro = [
+  if (!envios.length) throw new Error(`Ningún proyecto coincide con --solo ${SOLO.join(',')}`);
+  const intro = SOLO.length ? [
+    `✏️ *Corrección del informe semanal de QA · semana del ${diaMes(rango.desde)} al ${diaMes(rango.hasta)}*`,
+    `Abajo va el informe corregido de ${slackEsc(envios.map((e) => e.p.nombre).join(', '))}. Reemplaza al que se mandó antes: reenviar este.`,
+  ].join('\n') : [
     `🚨 *ATENCIÓN PM'S: REVISAR* 🚨`,
     `*Informe semanal de QA Angel & Claude · semana del ${diaMes(rango.desde)} al ${diaMes(rango.hasta)}*`,
     '',
