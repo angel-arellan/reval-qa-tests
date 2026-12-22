@@ -129,11 +129,19 @@ const sitios = [
     // pisándose). No es un bug de producción — reintentar la interacción no lo resuelve de
     // forma determinística. Se valida best-effort en vez de bloquear el test por esto.
     quantityCheckSoft: true,
+    // Desde el 21-dic-2026 (theme nuevo) la sección de compra de la ficha tiene la clase del sabor
+    // (ej. «bg-flavor-mint-cookies-and-cream»), que matchea el [class*="cookie"] de la limpieza
+    // de popups: se borraba entera con el botón ADD TO BAG adentro. Se protegen esas secciones
+    // por su propia clase (la limpieza corre mientras la página carga, antes de que el botón
+    // exista adentro).
+    popupProteger: '[class*="bg-flavor-"]',
     header: {
       hasMegaMenu: true,
-      hoverSelector: 'nav a:has-text("Shop All")',
-      submenuSelector: '#mega',
-      subcategoryLinkSelector: '#mega a[href^="/products/"]',
+      // Theme nuevo (21-dic-2026): el ítem «Shop All» abre un panel [data-mega]
+      // (#SiteHeaderMega-1) con los sabores en la columna «Core Menu». Ya no existe #mega.
+      hoverSelector: 'a[data-mega-trigger]:has-text("Shop All")',
+      submenuSelector: '[data-mega]:has(nav[aria-label="Core Menu"])',
+      subcategoryLinkSelector: 'nav[aria-label="Core Menu"] a[href^="/products/"]',
       visibilityCheck: 'boundingBox', // este theme mantiene opacity:1 siempre, isVisible() da falso positivo
     },
     collection: {
