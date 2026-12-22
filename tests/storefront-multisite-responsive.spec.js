@@ -15,6 +15,7 @@
 const { test, expect, devices } = require('@playwright/test');
 const sites = require('./config/sites');
 const { pathPdpDisponible } = require('./helpers/pdp-disponible');
+const { verificacionPersiste } = require('./helpers/verificacion-shopify');
 const ajustes = require('./config/responsive');
 
 // defaultBrowserType no se puede fijar dentro de un describe; se descarta y se corre en
@@ -84,10 +85,17 @@ async function visitar(page, url) {
   // funcional): se les da margen antes de medir.
   await page.waitForLoadState('networkidle', { timeout: 3000 }).catch(() => {});
   await page.waitForTimeout(1500);
-  // Si la tienda respondió con la verificación anti-robots (solo a IPs de datacenter), no tiene
-  // sentido medir nada: se informa como bloqueo y el informe semanal no lo cuenta como falla.
-  if (/Just a moment/i.test(await page.title().catch(() => ''))) {
-    throw new Error(`Bloqueo en ${new URL(url).pathname}: la tienda pidió verificación anti-robots a los servidores de prueba`);
+  // Si la tienda respondió con la verificación anti-robots (solo a IPs de datacenter), se espera a
+  // que se resuelva sola y se reintenta una vez a los 30 s. Si sigue, no tiene sentido medir nada:
+  // se informa como bloqueo y el informe semanal no lo cuenta como falla. Nunca se resuelve.
+  if (await verificacionPersiste(page)) {
+    await page.waitForTimeout(30000);
+    response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => response);
+    await page.waitForLoadState('load', { timeout: 20000 }).catch(() => {});
+    if (await verificacionPersiste(page)) {
+      throw new Error(`Bloqueo en ${new URL(url).pathname}: la tienda pidió verificación anti-robots a los servidores de prueba`);
+    }
+    await page.waitForTimeout(1500);
   }
   return response;
 }
@@ -155,8 +163,17 @@ async function medirOverflow(page, ignorar = []) {
 
 async function chequearOverflow(page, site, lista, dispositivo) {
   const problemas = [];
+  const bloqueadas = [];
   for (const { nombre, url } of lista) {
-    await visitar(page, url);
+    try {
+      await visitar(page, url);
+    } catch (e) {
+      // Una página con verificación anti-robots se saltea (no es un problema de la tienda) y se
+      // miden las demás. Si todas quedan bloqueadas, se informa como bloqueo.
+      if (!/^Bloqueo en /.test(e.message) || bloqueadas.length + 1 >= lista.length) throw e;
+      bloqueadas.push(nombre);
+      continue;
+    }
     const { overflow, culpables } = await medirOverflow(page, site.overflowIgnorar || []);
     if (overflow > TOLERANCIA_OVERFLOW_PX) {
       problemas.push(`${nombre}: ${overflow}px de overflow (${url})${culpables.length ? ` → ${culpables.join(', ')}` : ''}`);
@@ -164,6 +181,9 @@ async function chequearOverflow(page, site, lista, dispositivo) {
   }
   if (site.overflowIgnorar?.length) {
     test.info().annotations.push({ type: 'info', description: `Overflow: no se midió ${site.overflowIgnorar.join(', ')} en ${site.name} (desborde conocido e informado).` });
+  }
+  if (bloqueadas.length) {
+    test.info().annotations.push({ type: 'warning', description: `Overflow: ${bloqueadas.join(', ')} de ${site.name} no se midió porque Shopify pidió verificación anti-robots a los servidores de prueba.` });
   }
   expect(problemas, `Overflow horizontal en ${dispositivo} en ${site.name}:\n${problemas.map((p) => `  • ${p}`).join('\n')}`).toHaveLength(0);
 }

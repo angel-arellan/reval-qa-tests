@@ -100,9 +100,17 @@ const DOMINIOS_POPUP_BLOQUEADOS = [/alia-prod\.com/, /attn\.tv/, /osano\.com/, /
 // (`cart.drawerCollidesWithPopupSelector: true`) por excluir de esta limpieza cualquier
 // elemento que CONTENGA su propio `cart.containerSelector` real, sin tocar el comportamiento
 // para ningún sitio que no lo active.
+//
+// `popupProteger` (a nivel sitio): mismo mecanismo para cualquier otra parte real de la página
+// que matchee POPUP_SELECTOR por casualidad (ej. Stars + Honey, cuya sección de compra tiene la
+// clase «bg-flavor-mint-cookies-and-cream» y caía en [class*="cookie"]). Se excluye todo lo que
+// sea o contenga ese selector.
 function popupSelectorParaSitio(site) {
-  if (site?.cart?.drawerCollidesWithPopupSelector && site.cart.containerSelector) {
-    const contenedor = site.cart.containerSelector;
+  const proteger = [];
+  if (site?.cart?.drawerCollidesWithPopupSelector && site.cart.containerSelector) proteger.push(site.cart.containerSelector);
+  if (site?.popupProteger) proteger.push(site.popupProteger);
+  if (proteger.length) {
+    const contenedor = proteger.join(', ');
     // POPUP_SELECTOR es una lista separada por comas (varios selectores simples); encadenar
     // ":not(...)" directo al final de un string con comas solo modificaría el ÚLTIMO
     // selector de la lista, no todos. Se envuelve con :is(...) para agrupar la lista entera
@@ -495,6 +503,15 @@ async function clickYEsperarCambio(page, btn, scope, quantityDisplay, valorAnter
   // mandan quantity=0, vaciando el carrito. Se espera a que la red se calme antes de seguir.
   await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
   return valor;
+}
+
+// Aviso de la propia tienda de que no hay más stock para sumar unidades. Devuelve el texto del
+// aviso o null.
+const AVISO_LIMITE_STOCK = /[^.\n]*(due to availability|not enough (stock|inventory)|only \d+ (items?|units?|left)|no hay (suficiente )?stock|stock (disponible )?insuficiente|cantidad m[aá]xima disponible)[^.\n]*/i;
+async function avisoLimiteStock(page) {
+  const texto = await page.locator('body').innerText({ timeout: 3000 }).catch(() => '');
+  const m = texto.match(AVISO_LIMITE_STOCK);
+  return m ? m[0].trim().slice(0, 120) : null;
 }
 
 // En algunos sitios el cambio de cantidad es genuinamente flaky en automation (condición de
@@ -951,13 +968,23 @@ for (const site of sites) {
         .poll(
           () =>
             page.evaluate(() => {
-              const links = [...document.querySelectorAll('a[href*="/products/"]')].filter((a) => {
+              let links = [...document.querySelectorAll('a[href*="/products/"]')].filter((a) => {
                 // Solo etiquetas semánticas e ids: matchear por clase es demasiado amplio (el
                 // <body> de varios themes tiene clases como "site-header-sticky").
                 if (a.closest('header, nav, footer, [role="dialog"], [role="navigation"], [id*="header" i], [id*="mega" i]')) return false;
+                // Copias ocultas de carruseles (slides clonados con aria-hidden).
+                if (a.closest('[aria-hidden="true"]')) return false;
                 const r = a.getBoundingClientRect();
+                // Dentro de la pantalla en horizontal: los slides de un carrusel quedan a los
+                // costados y el click falla con «Element is outside of the viewport» (visto en
+                // la barra de anuncios de Stars + Honey, 21-dic-2026).
+                if (r.right <= 0 || r.left >= window.innerWidth) return false;
                 return r.width > 0 && r.height > 0 && getComputedStyle(a).visibility !== 'hidden';
               });
+              // Si hay <main>, la grilla está ahí: se prefieren esos links a los de barras de
+              // anuncios u otros bloques de fuera.
+              const enMain = links.filter((a) => a.closest('main'));
+              if (enMain.length) links = enMain;
               links.forEach((a) => a.setAttribute('data-qa-producto', ''));
               return links.length > 0;
             }),
@@ -1007,7 +1034,15 @@ for (const site of sites) {
         const incBtn = item.locator(site.cart.quantityIncreaseSelector).first();
         if (await incBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
           const valorSubido = await clickYEsperarCambio(page, incBtn, item, site.cart.quantityDisplay, valorAntes);
-          verificarCambioCantidad(test, site, valorSubido, valorAntes, `La cantidad no subió en el carrito de ${site.name}`);
+          const limitePorStock = valorAntes !== null && valorSubido === valorAntes && (await avisoLimiteStock(page));
+          if (limitePorStock) {
+            // La tienda no deja sumar más unidades porque no hay stock y lo avisa en el carrito
+            // (ej. Comfrt, 22-dic-2026: «Only 1 item was added to your cart due to
+            // availability»). Es el comportamiento correcto: no se cuenta como falla.
+            test.info().annotations.push({ type: 'info', description: `Cantidad: ${site.name} avisó que no hay más stock de esa variante («${limitePorStock}»); no se pudo subir a ${Number(valorAntes) + 1}.` });
+          } else {
+            verificarCambioCantidad(test, site, valorSubido, valorAntes, `La cantidad no subió en el carrito de ${site.name}`);
+          }
 
           // Solo se baja si la subida se confirmó: si el "+" no registró (sitios con
           // quantityCheckSoft) y se aprieta "−" igual, la cantidad pasa de 1 a 0 y el propio
