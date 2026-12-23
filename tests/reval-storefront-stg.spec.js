@@ -14,7 +14,9 @@ const { test, expect, devices } = require('@playwright/test');
 
 const BASE = 'https://demo.appreval.com';
 const PASSWORD = 'latech';
-const PRODUCTO_FIJO = 'magnesio-bisglicinato-copy';
+// Productos de la tienda de prueba con suscripción activa (se prueban en orden). No usar
+// «vitamina-d3-k2» (Green Boost Doypack): queda sin stock a propósito para probar reemplazos.
+const PRODUCTOS_FIJOS = ['magnesio-bisglicinato', 'vitamina-c', 'omega-3'];
 const ANALITICA = /(google-analytics\.com|analytics\.google\.com)\/(g\/)?collect|facebook\.com\/tr|\/\.well-known\/shopify\/monorail|monorail-edge\.shopifysvc\.com/;
 
 test.beforeEach(async ({ page }) => {
@@ -49,10 +51,10 @@ async function validarSinErrores(page, contexto) {
   for (const malo of ['Error 500', 'undefined', 'NaN']) expect(texto, `${contexto}: aparece "${malo}" en pantalla`).not.toContain(malo);
 }
 
-// Un producto con opción de suscripción. Se prefiere el fijo; si dejó de existir o no tiene
-// stock, el primero del catálogo que la tenga (se saltean los productos de prueba de QA).
+// Un producto con opción de suscripción. Se prefieren los fijos; si ninguno la tiene, el primero
+// del catálogo que la tenga (se saltean los productos de prueba de QA).
 async function irAProductoSuscribible(page) {
-  const candidatos = [PRODUCTO_FIJO];
+  const candidatos = [...PRODUCTOS_FIJOS];
   const json = await page.request.get(`${BASE}/products.json?limit=50`).then((r) => r.json()).catch(() => ({ products: [] }));
   for (const p of json.products || []) {
     if (!/test|qa-|caja|cajita|regalo|sin-stock/i.test(p.handle) && p.variants?.some((v) => v.available)) candidatos.push(p.handle);
@@ -65,7 +67,7 @@ async function irAProductoSuscribible(page) {
   throw new Error('No se encontró ningún producto con opción de suscripción en la tienda de prueba de Reval');
 }
 
-const botonAgregar = (page) => page.locator('main button, form button').filter({ hasText: /^\s*Agregar al carrito\s*$/ }).first();
+const botonAgregar = (page) => page.locator('main button:visible, form button:visible').filter({ hasText: /^\s*Agregar al carrito\s*$/ }).first();
 const carritoReval = (page) => page.evaluate(() => JSON.parse(localStorage.getItem('reval_cart_v1') || '{"items":[]}').items || []);
 
 async function suscripcionHastaCheckoutYVuelta(page) {
