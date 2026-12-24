@@ -507,7 +507,8 @@ async function clickYEsperarCambio(page, btn, scope, quantityDisplay, valorAnter
 
 // Aviso de la propia tienda de que no hay más stock para sumar unidades. Devuelve el texto del
 // aviso o null.
-const AVISO_LIMITE_STOCK = /[^.\n]*(due to availability|not enough (stock|inventory)|only \d+ (items?|units?|left)|no hay (suficiente )?stock|stock (disponible )?insuficiente|cantidad m[aá]xima disponible)[^.\n]*/i;
+// (Comfrt, 24-dic-2026: «The maximum quantity of this item is already in your cart».)
+const AVISO_LIMITE_STOCK = /[^.\n]*(due to availability|not enough (stock|inventory)|only \d+ (items?|units?|left)|maximum quantity[^.\n]*(in|to) (your|the) cart|no hay (suficiente )?stock|stock (disponible )?insuficiente|cantidad m[aá]xima (disponible|[^.\n]*en (tu|el) carrito))[^.\n]*/i;
 async function avisoLimiteStock(page) {
   const texto = await page.locator('body').innerText({ timeout: 3000 }).catch(() => '');
   const m = texto.match(AVISO_LIMITE_STOCK);
