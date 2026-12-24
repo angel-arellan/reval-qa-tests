@@ -14,9 +14,11 @@ const { test, expect, devices } = require('@playwright/test');
 
 const BASE = 'https://demo.appreval.com';
 const PASSWORD = 'latech';
-// Productos de la tienda de prueba con suscripción activa (se prueban en orden). No usar
+// Productos de la tienda de prueba con suscripción activa (se prueban en orden). Los planes de
+// staging se archivan y se rearman seguido: el 23-dic-2026 se archivaron los del Magnesio y Omega-3,
+// así que primero van los del plan «5% Off - EN» (Jet Lag, Melatonin-Free). No usar
 // «vitamina-d3-k2» (Green Boost Doypack): queda sin stock a propósito para probar reemplazos.
-const PRODUCTOS_FIJOS = ['magnesio-bisglicinato', 'vitamina-c', 'omega-3'];
+const PRODUCTOS_FIJOS = ['jet-lag', 'melatonin-free', 'magnesio-bisglicinato', 'vitamina-c'];
 const ANALITICA = /(google-analytics\.com|analytics\.google\.com)\/(g\/)?collect|facebook\.com\/tr|\/\.well-known\/shopify\/monorail|monorail-edge\.shopifysvc\.com/;
 
 test.beforeEach(async ({ page }) => {
@@ -52,8 +54,9 @@ async function validarSinErrores(page, contexto) {
 }
 
 // Un producto con opción de suscripción. Se prefieren los fijos; si ninguno la tiene, el primero
-// del catálogo que la tenga (se saltean los productos de prueba de QA).
-async function irAProductoSuscribible(page) {
+// del catálogo que la tenga (se saltean los productos de prueba de QA). Con compraUnica, además
+// tiene que ofrecer «Compra única» (hay productos que se venden solo por suscripción).
+async function irAProductoSuscribible(page, { compraUnica = false } = {}) {
   const candidatos = [...PRODUCTOS_FIJOS];
   const json = await page.request.get(`${BASE}/products.json?limit=50`).then((r) => r.json()).catch(() => ({ products: [] }));
   for (const p of json.products || []) {
@@ -62,7 +65,9 @@ async function irAProductoSuscribible(page) {
   for (const handle of [...new Set(candidatos)].slice(0, 6)) {
     await page.goto(`${BASE}/products/${handle}`, { waitUntil: 'domcontentloaded' });
     const opcion = page.locator('label', { hasText: /Suscribirme/i }).first();
-    if (await opcion.waitFor({ state: 'visible', timeout: 10000 }).then(() => true).catch(() => false)) return handle;
+    if (!(await opcion.waitFor({ state: 'visible', timeout: 10000 }).then(() => true).catch(() => false))) continue;
+    if (!compraUnica) return handle;
+    if (await page.locator('label', { hasText: /Compra única/i }).first().isVisible().catch(() => false)) return handle;
   }
   throw new Error('No se encontró ningún producto con opción de suscripción en la tienda de prueba de Reval');
 }
@@ -112,8 +117,8 @@ test.describe('Reval STAGING – compra en la tienda de prueba (sin pagar)', () 
   });
 
   test('STG-SF02: Compra única - producto, carrito, checkout de Shopify y vuelta al carrito', async ({ page }) => {
-    await irAProductoSuscribible(page);
-    await page.locator('label', { hasText: /Compra única/i }).first().click().catch(() => {});
+    await irAProductoSuscribible(page, { compraUnica: true });
+    await page.locator('label', { hasText: /Compra única/i }).first().click({ timeout: 10000 });
     await page.waitForTimeout(1000);
     const alta = page.waitForResponse((r) => /\/cart\/add(\.js)?/.test(r.url()) && r.request().method() === 'POST', { timeout: 15000 }).catch(() => null);
     await botonAgregar(page).click();
