@@ -69,7 +69,7 @@ async function irAProductoSuscribible(page, { compraUnica = false } = {}) {
     if (!compraUnica) return handle;
     if (await page.locator('label', { hasText: /Compra única/i }).first().isVisible().catch(() => false)) return handle;
   }
-  throw new Error('No se encontró ningún producto con opción de suscripción en la tienda de prueba de Reval');
+  throw new Error('No se encontró ningún producto con opción de suscripción en la tienda de prueba de Reval. Revisar que haya al menos un plan activo con productos en Reval staging → Planes.');
 }
 
 const botonAgregar = (page) => page.locator('main button:visible, form button:visible').filter({ hasText: /^\s*Agregar al carrito\s*$/ }).first();
