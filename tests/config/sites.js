@@ -593,9 +593,12 @@ const sitios = [
     quantityCheckSoft: true,
     header: {
       hasMegaMenu: true,
-      hoverSelector: 'nav.hN5STude a[href="/collections/women"]',
-      submenuSelector: 'nav.hN5STude li:has(a[href="/collections/women"]) div.H4u1QLWD',
-      subcategoryLinkSelector: 'nav.hN5STude a[href="/collections/womens-new-arrivals"]',
+      // Desde dic-2026 RBX reparte a cada visitante (al azar, por cookie de Outsmartly) entre el
+      // sitio viejo (bundle .green) y el nuevo «Bento Box» (bundle .blue, constructor Bite). Cada
+      // selector lleva las dos versiones separadas por coma: la que no aplica no existe en la página.
+      hoverSelector: 'nav.hN5STude a[href="/collections/women"], nav[class*="wrapperNav"] a[href="/collections/women"]',
+      submenuSelector: 'nav.hN5STude li:has(a[href="/collections/women"]) div.H4u1QLWD, nav[class*="wrapperNav"] li:has(> a[href="/collections/women"]) div[class*="wrapperOutside"]',
+      subcategoryLinkSelector: 'nav.hN5STude a[href="/collections/womens-new-arrivals"], nav[class*="wrapperNav"] a[href="/collections/womens-new-arrivals"]',
       visibilityCheck: 'isVisible',
     },
     collection: {
@@ -606,7 +609,7 @@ const sitios = [
         // La sección "Size" del panel arranca colapsada (max-height: 0) — hay que expandirla
         // clickeando su header antes de que el checkbox/label de talla sea clickeable de verdad.
         sectionToggleSelector: 'h3:has-text("Size")',
-        labelSelector: 'label[for="M"]',
+        labelSelector: 'label[for="M"], label[class*="choice__"]:has(> span[class*="sizeLabel__"]:text-is("M"))',
         // El checkbox por sí solo NO cambia la URL: hace falta un click explícito en "Apply"
         // (queda deshabilitado hasta que se elige al menos una opción).
         applyButtonSelector: 'button:has-text("Apply")',
@@ -618,7 +621,7 @@ const sitios = [
     pdp: {
       path: '/products/prime-tech-flex-ultra-hold-7-8-legging',
       variantType: 'radio-label',
-      variantInputSelector: 'div.q1Mgl3qw div.rU07pP8T:not(.inuw22pw)',
+      variantInputSelector: 'div.q1Mgl3qw div.rU07pP8T:not(.inuw22pw), div[class*="sizes__"] > div[class*="tile__"]:not([class*="disabled__"])',
       variantIsLabel: true,
       quantitySelector: null,
       addToCartSelector: 'button:has-text("add to cart")',
@@ -631,15 +634,15 @@ const sitios = [
       // +/- y Checkout) es su ÚLTIMO hijo directo; no tiene ningún atributo estable (ni role,
       // ni aria-label, ni data-*), así que se referencia por posición estructural en vez de
       // por su clase CSS-module hasheada (cambia entre builds).
-      containerSelector: '#slide-in-cart-feature-default > div:last-child',
-      itemSelector: '.bwWhQE2u',
-      quantityIncreaseSelector: '.qEaCUxxL span:has-text("+")',
-      quantityDecreaseSelector: '.qEaCUxxL span:has-text("-")',
-      quantityDisplay: { type: 'text', selector: '.qEaCUxxL p' },
+      containerSelector: '#slide-in-cart-feature-default > div:last-child, .cartContents, #cart-checkout-content',
+      itemSelector: '.bwWhQE2u, [class*="compactItem__"]',
+      quantityIncreaseSelector: '.qEaCUxxL span:has-text("+"), button[aria-label="Increase quantity"]',
+      quantityDecreaseSelector: '.qEaCUxxL span:has-text("-"), button[aria-label="Decrease quantity"]',
+      quantityDisplay: { type: 'text', selector: '.qEaCUxxL p, [class*="compactQuantity__"] p' },
       // Relativo al containerSelector de arriba (el spec hace cartRoot.locator(...)): con el
       // prefijo viejo "#slide-in-cart-feature-default a:has-text(...)" el spec buscaba un
       // segundo elemento con ese mismo id ANIDADO dentro del panel, que no existe.
-      checkoutButtonSelector: 'a:has-text("Checkout")',
+      checkoutButtonSelector: 'a:has-text("Checkout"), button:has-text("Checkout")',
     },
   },
   {

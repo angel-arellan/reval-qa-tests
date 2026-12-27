@@ -68,11 +68,10 @@ async function conectarReval(request, { url, clave, secreto }) {
 
 // Los mismos chequeos para staging y producción: cada uno es un módulo del panel.
 function testsDelPanel(test, { prefijo, url, secreto, conDatos }) {
-  let reval;
-  const entrar = async (request) => {
-    if (!reval) reval = await conectarReval(request, { url, clave: process.env[secreto], secreto });
-    return reval;
-  };
+  // Una conexión por prueba: el `request` de Playwright se cierra al terminar cada test, así que
+  // reusar la de la primera prueba hacía fallar a las siguientes («Target page, context or
+  // browser has been closed») y solo pasaban en el reintento.
+  const entrar = (request) => conectarReval(request, { url, clave: process.env[secreto], secreto });
   const numero = (v, campo) => expect(Number.isFinite(v), `${campo} no es un número válido (${v})`).toBe(true);
 
   test(`${prefijo} - PANEL01: Acceso al panel (clave de solo lectura)`, async ({ request }) => {
