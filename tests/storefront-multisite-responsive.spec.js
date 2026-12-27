@@ -100,6 +100,18 @@ async function visitar(page, url) {
   return response;
 }
 
+// Banner de cookies de la tienda (site.cookieBannerAcceptSelector en sites.js). Ej.: OneTrust en
+// Three Bird Nest, que solo aparece a IPs de EE. UU./Europa (los servidores de GitHub, no desde
+// Argentina): su fondo gris tapa el menú ya abierto y el test lo contaba como "no se abrió".
+async function aceptarCookies(page, site, espera = 5000) {
+  if (!site.cookieBannerAcceptSelector) return false;
+  const boton = page.locator(site.cookieBannerAcceptSelector).first();
+  if (!(await boton.waitFor({ state: 'visible', timeout: espera }).then(() => true).catch(() => false))) return false;
+  await boton.click({ timeout: 5000 }).catch(() => boton.evaluate((el) => el.click()).catch(() => {}));
+  await page.waitForTimeout(800);
+  return true;
+}
+
 async function urlPdp(page, site) {
   if (site.pdp?.path) return new URL(await pathPdpDisponible(page.request, site), site.baseUrl).href;
   for (const path of [site.collection?.path, site.search?.term && `/search?q=${encodeURIComponent(site.search.term)}&type=product`]) {
@@ -214,7 +226,9 @@ async function fotoNavegables(page) {
 // (confirmado en starsandhoney.com, donde el botón pasa de "MENU" a "CLOSE").
 async function estadoToggle(toggle) {
   return toggle.evaluate((el) => ({
-    expandido: el.getAttribute('aria-expanded') === 'true' || !!el.closest('details')?.open,
+    // Menús hechos con un <label> que tilda un input oculto (ej. Three Bird Nest: label.hamburger →
+    // input#menu-toggle): el estado está en el input, y las categorías son <div>, no links.
+    expandido: el.getAttribute('aria-expanded') === 'true' || !!el.closest('details')?.open || (el.tagName === 'LABEL' && !!el.control?.checked),
     texto: (el.innerText || '').trim(),
     claseBody: document.body.className,
   })).catch(() => null);
@@ -237,6 +251,7 @@ for (const site of sites) {
     test(`${site.id}-RESP-03: Mobile - Menú hamburguesa abre y muestra la navegación`, async ({ page }) => {
       test.skip(cfg.menuMobile === false, 'Sitio sin menú hamburguesa (ver tests/config/responsive.js)');
       await visitar(page, site.baseUrl);
+      await aceptarCookies(page, site);
 
       const selectores = cfg.menuMobile?.toggle ? [cfg.menuMobile.toggle] : TOGGLES_MENU;
       let toggle = null;
@@ -276,6 +291,9 @@ for (const site of sites) {
       await toggle.evaluate((el) => el.click());
       await page.waitForTimeout(2000);
       let resultado = await evaluar();
+      // Si el banner de cookies apareció recién después del click, tapa el menú abierto: se
+      // acepta y se vuelve a medir antes de tocar de nuevo el botón (que lo cerraría).
+      if (!resultado.abierto && await aceptarCookies(page, site, 1000)) resultado = await evaluar();
       if (!resultado.abierto) {
         await toggle.tap({ timeout: 5000, force: true }).catch(() => {});
         await page.waitForTimeout(2000);

@@ -11,6 +11,7 @@
 // cardTokenId), por si algo cambiara en el futuro.
 
 const { test, expect, devices } = require('@playwright/test');
+const { conectarReval } = require('./helpers/reval-mcp');
 
 const BASE = 'https://demo.appreval.com';
 const PASSWORD = 'latech';
@@ -69,7 +70,27 @@ async function irAProductoSuscribible(page, { compraUnica = false } = {}) {
     if (!compraUnica) return handle;
     if (await page.locator('label', { hasText: /Compra única/i }).first().isVisible().catch(() => false)) return handle;
   }
-  throw new Error('No se encontró ningún producto con opción de suscripción en la tienda de prueba de Reval. Revisar que haya al menos un plan activo con productos en Reval staging → Planes.');
+  // Antes de dar falla, se pregunta a Reval (clave de solo lectura, la misma del panel) si hay
+  // planes activos. Con 0 no es un error de Reval sino de los datos de staging (el 24-dic-2026 se
+  // archivaron todos): se saltea avisando el motivo. Si hay planes y la tienda igual no ofrece
+  // suscripción, sí es una falla real y el test falla.
+  const planes = await planesActivosStaging(page.request);
+  test.skip(planes === 0, 'Reval staging no tiene ningún plan activo con productos, así que la tienda de prueba no ofrece suscripción y no se puede probar la compra. Activar un plan en Reval staging → Planes.');
+  throw new Error(`No se encontró ningún producto con opción de suscripción en la tienda de prueba de Reval${planes ? ` aunque hay ${planes} plan(es) activo(s) en Reval staging` : ''}. Revisar Reval staging → Planes.`);
+}
+
+// Cantidad de planes activos (de producto, con al menos un producto activo) en Reval staging, o
+// null si no se pudo consultar (sin clave o sin respuesta).
+async function planesActivosStaging(request) {
+  const clave = process.env.REVAL_STG_API_KEY;
+  if (!clave) return null;
+  try {
+    const reval = await conectarReval(request, { url: 'https://staging.api.appreval.com/mcp', clave, secreto: 'REVAL_STG_API_KEY' });
+    const res = await reval.usar('list_plans', { status: 'active', type: 'standard', first: 100 });
+    return (res.plans || []).filter((p) => (p.products || []).some((x) => x.status === 'active')).length;
+  } catch {
+    return null;
+  }
 }
 
 const botonAgregar = (page) => page.locator('main button:visible, form button:visible').filter({ hasText: /^\s*Agregar al carrito\s*$/ }).first();
