@@ -69,7 +69,7 @@ async function bloquearPopups(page) {
   });
 }
 
-async function visitar(page, url) {
+async function visitar(page, url, { lanzarBloqueo = false } = {}) {
   // Si un script de terceros cuelga el domcontentloaded (visto en Bare Necessities, que
   // responde en <1s), se reintenta una vez esperando solo la respuesta del servidor.
   let response;
@@ -93,7 +93,11 @@ async function visitar(page, url) {
     response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => response);
     await page.waitForLoadState('load', { timeout: 20000 }).catch(() => {});
     if (await verificacionPersiste(page)) {
-      throw new Error(`Bloqueo en ${new URL(url).pathname}: la tienda pidió verificación anti-robots a los servidores de prueba`);
+      const motivo = `Bloqueo en ${new URL(url).pathname}: la tienda pidió verificación anti-robots a los servidores de prueba`;
+      // Se saltea con el motivo en vez de fallar: no es un problema de la tienda (dic-2026).
+      // chequearOverflow pide el error para seguir midiendo las demás páginas.
+      if (lanzarBloqueo) throw new Error(motivo);
+      test.skip(true, motivo);
     }
     await page.waitForTimeout(1500);
   }
@@ -178,11 +182,12 @@ async function chequearOverflow(page, site, lista, dispositivo) {
   const bloqueadas = [];
   for (const { nombre, url } of lista) {
     try {
-      await visitar(page, url);
+      await visitar(page, url, { lanzarBloqueo: true });
     } catch (e) {
       // Una página con verificación anti-robots se saltea (no es un problema de la tienda) y se
-      // miden las demás. Si todas quedan bloqueadas, se informa como bloqueo.
-      if (!/^Bloqueo en /.test(e.message) || bloqueadas.length + 1 >= lista.length) throw e;
+      // miden las demás. Si todas quedan bloqueadas, la prueba se saltea con el motivo.
+      if (!/^Bloqueo en /.test(e.message)) throw e;
+      if (bloqueadas.length + 1 >= lista.length) test.skip(true, e.message);
       bloqueadas.push(nombre);
       continue;
     }
