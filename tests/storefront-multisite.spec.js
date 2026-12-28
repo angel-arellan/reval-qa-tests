@@ -281,14 +281,21 @@ async function aceptarCookies(page, site) {
   }
 }
 
+// Bloqueo de la tienda a los servidores de prueba (verificación anti-robots o HTTP 429 de Shopify
+// en las IPs compartidas de GitHub): un comprador real no lo ve y el informe semanal ya no lo
+// contaba como falla. Desde dic-2026 la prueba se saltea con el motivo en vez de fallar, para que
+// no lleguen avisos de falla por algo que no es de la tienda.
+function saltearPorBloqueo(motivo) {
+  test.skip(true, motivo);
+}
+
 async function validarSinErrores(page, contexto) {
   const bodyText = await page.locator('body').innerText();
   const pageTitle = await page.title();
 
-  expect(pageTitle, `Bloqueo en ${contexto}`).not.toContain('Just a moment...');
-  // Verificación nueva de Shopify («Quick security check», dic-2026): se informa como bloqueo
-  // y no como «no se encontró el elemento», para que el informe semanal no la cuente como falla.
-  expect(await hayVerificacion(page), `Bloqueo en ${contexto}: Shopify pidió verificación anti-robots a los servidores de prueba`).toBe(false);
+  if (pageTitle.includes('Just a moment...')) saltearPorBloqueo(`Bloqueo en ${contexto}: la tienda pidió verificación anti-robots a los servidores de prueba`);
+  // Verificación nueva de Shopify («Quick security check», dic-2026).
+  if (await hayVerificacion(page)) saltearPorBloqueo(`Bloqueo en ${contexto}: Shopify pidió verificación anti-robots a los servidores de prueba`);
   expect(bodyText, `Error 500 en ${contexto}`).not.toContain('Error 500');
   expect(bodyText, `Error 404 en ${contexto}`).not.toContain('404 Not Found');
   // La página 404 de Shopify no siempre dice "404 Not Found" en el cuerpo (cada theme la
@@ -628,7 +635,7 @@ async function agregarProductoAlCarrito(page, site, BASE_URL) {
     await addBtn.click({ force: true });
     respuesta = await addToCartResponse;
     if (respuesta && respuesta.status() === 429) {
-      throw new Error(`Bloqueo en Carrito: Shopify limitó el agregar al carrito desde los servidores de prueba (HTTP 429) en ${site.name}`);
+      saltearPorBloqueo(`Bloqueo en Carrito: Shopify limitó el agregar al carrito desde los servidores de prueba (HTTP 429) en ${site.name}`);
     }
   }
   await page.waitForTimeout(1000);
