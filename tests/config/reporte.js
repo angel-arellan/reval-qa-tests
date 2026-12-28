@@ -119,7 +119,14 @@ module.exports = {
   // Fallas que el equipo ya confirmó que son de nuestras pruebas (ej. el sitio cambió el diseño y
   // todavía no se actualizó la prueba), para que no salgan en el informe aunque sigan abiertas.
   // { proyecto: '<id>', desde: 'AAAA-MM-DD', hasta: 'AAAA-MM-DD' (opcional), motivo: '...' }
-  incidentesInternos: [],
+  incidentesInternos: [
+    // El menú mobile sí abría: la prueba no lo detectaba (menú de <label> y banner de cookies
+    // encima desde los servidores de GitHub). Arreglado en la prueba el 27-dic (PR #14).
+    { proyecto: 'THREEBIRDNEST', desde: '2026-12-23', hasta: '2026-12-27', motivo: 'prueba del menú mobile no detectaba el menú abierto (PR #14)' },
+    // Se archivaron los planes de la tienda de prueba (sin productos con suscripción): no es una
+    // falla de Reval. La prueba se ajustó el 24 y el 27-dic (PR #12 y #14).
+    { proyecto: 'REVAL_STG', desde: '2026-12-23', hasta: '2026-12-28', motivo: 'planes de staging archivados; prueba ajustada (PR #12 y #14)' },
+  ],
 
   // Nombre que muestra el informe cuando no debe ser el `name` de sites.js. El `name` sigue
   // igual porque arma los nombres de los jobs de GitHub, y el informe los busca por ese nombre.
